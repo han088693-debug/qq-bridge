@@ -1,5 +1,6 @@
 // Safe audit suite: fixtures and mocks only, never production QQ/DSH.
 import path from 'node:path';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
@@ -17,6 +18,10 @@ const tests = [
   'test-md-to-plain.mjs', 'test-slang-learn.mjs', 'test-mux-reconnect.mjs',
   'test-token-economy.mjs', 'test-qq-model-view.mjs', 'test-qq-preset-contract.mjs',
   'test-reply-wait.mjs', 'test-preset-prompt.mjs', 'test-role-card.mjs',
+  // 日记本：一天一个 Markdown 文件 + index.jsonl，校验日期/长度/每日条数/标签收敛。
+  'test-diary.mjs',
+  // 发图：允许目录白名单、realpath 越界拒绝、魔数校验、大小上限与列表过滤。
+  'test-image-send.mjs',
   // 体检修复回归：无令牌智能体调用面、send-burst 失败回滚、唤醒限频重试、
   // 定时器类暂存唤醒补发、collector 生命周期、ownerQQ 覆盖语义、预设名校验、
   // wake triggers 白名单、memory-update 边界、wait 租约归一化、md/黑话/表情/账本；
@@ -31,6 +36,9 @@ const tests = [
   // 二代「会话初始提示词」：只在首次唤醒注入、管理面隔离、损坏文件只读降级、
   // 以及控制台「立即唤醒」不得顶掉首次 bootstrap（否则初始提示词永远发不出去）。
   'test-v2-initial-prompt.mjs',
+  // 私聊专用改进：提醒库（增删查/到点只发一次/上限）、发送去重窗口、
+  // 发图前降采样（失败回退原图）、记忆整理解析。全程临时目录，不碰生产状态。
+  'test-private-improvements.mjs',
   // 令牌账本 / 价目表 与 体检修复回归（纯函数，无外部依赖）
   'test-token-usage.mjs', 'test-hardening.mjs',
   // 语音发送（纯函数 + 端点存在性；真发语音只在 --live 或 CLI 里做）
@@ -66,8 +74,66 @@ const tests = [
   //   · 静默检测不得冒充 hook 检测（心跳是 SnowLuma 本地定时器无条件发的）；
   //   · 客户端库版本不得低于 bot_status 出现的版本。
   'test-snowluma-upstream-health.mjs',
+  // 社交 v2 的离线新增能力（此前只在各自文件里跑，主审计没覆盖）：
+  // 表情筛选/品味/额度、发送去重、出站人味过滤、唤醒骰子、人设卡按需注入、
+  // 人味仪表盘、插件宿主、风格学习、@ 回复概率。
+  'test-at-reply-probability.mjs',
+  'test-outgoing-filter.mjs',
+  'test-persona-audit.mjs',
+  'test-plugin-host.mjs',
+  'test-reply-interval-local.mjs',
+  'test-sticker-memory-trends.mjs',
+  'test-sticker-optimization.mjs',
+  'test-stickers.mjs',
+  'test-style-learner.mjs',
+  'test-wake-extras.mjs',
+  'test-wake-role-card.mjs',
+  'test-wake-role-inject.mjs',
+  // 跨会话记忆的隐私边界（默认关闭/显式授权/不搬原文）与隐私扫描器自测。
+  'test-cross-memory.mjs',
+  'test-privacy-scan.mjs',
 ];
 let failed = 0;
+
+// 元测试：scripts/test-*.mjs 必须登记在主审计清单里，或在下面的显式豁免清单里
+// （每条写明为什么不能进离线审计）。新增测试忘了登记时这里直接失败，避免
+// 「主审计全绿，但新功能根本没跑」。
+const NOT_IN_AUDIT = new Map([
+  ['test-music-now.mjs', '依赖本机 Windows 媒体会话（GSMTC），CI/无播放器环境跑不了'],
+  ['test-vision-media.mjs', '读实时 config.json 并依赖真实 DNS/代理分支'],
+  ['test-onebot-connection.mjs', '需要本机 OneBot/SnowLuma 网关'],
+  ['test-forward.mjs', '需要真实合并转发数据'],
+  ['test-dsh-auth.mjs', '需要本机 DSH 实例'],
+  ['test-dsh-v2-wait.mjs', '需要本机 DSH 实例'],
+  ['test-dsh-session-retire.mjs', '需要本机 DSH 实例'],
+  ['test-v2-wait.mjs', '需要本机 DSH 实例'],
+  ['test-setup-dsh-idempotent.mjs', '会写用户 ~/.dsh 配置，属于手动验收'],
+  ['test-agent-preset-patches.mjs', '改仓库 patch 文件，属于发布流程'],
+  ['test-console-ui.mjs', '需要浏览器/本地服务'],
+  ['test-console.mjs', '需要本地控制台服务'],
+  ['test-mcp-exec.mjs', 'MCP 子进程集成，需要本机宿主环境'],
+  ['test-mcp-host.mjs', 'MCP 宿主集成，需要本机宿主环境'],
+  ['test-mcp-safe.mjs', 'MCP 集成，需要本机宿主环境'],
+  ['test-mcp-servers-stdio.mjs', 'MCP stdio 集成，需要本机宿主环境'],
+  ['test-mcp-web-search.mjs', '联网搜索集成'],
+  ['test-voice-preview.mjs', '需要人工试听'],
+]);
+{
+  const registered = new Set(tests);
+  const all = fs.readdirSync(path.join(root, 'scripts'))
+    .filter((f) => /^test-.*\.mjs$/.test(f) && f !== 'test-audit.mjs');
+  const missing = all.filter((f) => !registered.has(f) && !NOT_IN_AUDIT.has(f));
+  const stale = [...NOT_IN_AUDIT.keys()]
+    .filter((f) => registered.has(f) || !fs.existsSync(path.join(root, 'scripts', f)));
+  if (missing.length || stale.length) {
+    failed++;
+    if (missing.length) console.error(`FAILED audit registry: 未登记 ${missing.join(', ')}`);
+    if (stale.length) console.error(`FAILED audit registry: 豁免清单失效 ${stale.join(', ')}`);
+  } else {
+    console.log(`Audit registry: ${all.length} 个 test 脚本已分类（${registered.size} 个在套件里，${NOT_IN_AUDIT.size} 个显式豁免）。`);
+  }
+}
+
 for (const test of tests) {
   console.log(`\nRunning ${test}`);
   const result = spawnSync(process.execPath, [path.join(root, 'scripts', test)], {

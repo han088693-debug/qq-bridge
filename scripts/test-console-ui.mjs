@@ -59,7 +59,7 @@ try {
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
   page.on('dialog', dialog => dialog.accept());
   await page.goto(fixture.url);
-  await page.waitForFunction(() => document.getElementById('v2AgentPreset')?.value === 'qq-chat-v2' && document.getElementById('wlGroups')?.value.includes('123456789'));
+  await page.waitForFunction(() => document.getElementById('v2AgentPreset')?.value === 'qq-chat-v2' && document.getElementById('wlGroups')?.value.includes('123456'));
 
   async function navigate(view) {
     if (original) return;
@@ -138,8 +138,8 @@ try {
   });
 
   await test('Whitelist numeric parsing and security contracts', async () => {
-    for (const [id, value] of Object.entries({ wlGroups: '123456789，100003', wlPrivate: '100001 100002', dnGroups: '800001,800002', dnPrivate: '900001', ownerQQ: '100001' })) await fill(id, value);
-    assert.deepEqual(await clickWrite('#wlSave', '/api/whitelist'), { allow: { private: [100001, 100002], groups: [123456789, 100003] }, deny: { private: [900001], groups: [800001, 800002] }, ownerQQ: '100001' });
+    for (const [id, value] of Object.entries({ wlGroups: '123456，100003', wlPrivate: '100001 100002', dnGroups: '800001,800002', dnPrivate: '900001', ownerQQ: '100001' })) await fill(id, value);
+    assert.deepEqual(await clickWrite('#wlSave', '/api/whitelist'), { allow: { private: [100001, 100002], groups: [123456, 100003] }, deny: { private: [900001], groups: [800001, 800002] }, ownerQQ: '100001' });
     await check('secInterceptNotify', false);
     assert.deepEqual(await clickWrite('#secSave', '/api/security'), { interceptNotify: false });
   });
@@ -207,8 +207,8 @@ try {
     assert.equal(body.triggerProbability, 0.35);
     assert.equal(body.activeCheckMinMs, 12000);
     assert.deepEqual(body.mustReplyKeywords, ['鲸鱼', '测试']);
-    await (await reveal('#sStateKey')).selectOption('group:123456789');
-    assert.deepEqual(await clickWrite('#sStateIdle', '/api/social/state'), { key: 'group:123456789', phase: 'idle' });
+    await (await reveal('#sStateKey')).selectOption('group:123456');
+    assert.deepEqual(await clickWrite('#sStateIdle', '/api/social/state'), { key: 'group:123456', phase: 'idle' });
     assert.deepEqual(await clickWrite('#socialFlush', '/api/social/flush'), {});
   });
 
@@ -235,9 +235,9 @@ try {
 
   await test('Test message and AI notification reach only the mock endpoints', async () => {
     await (await reveal('#tsKind')).selectOption('group');
-    await fill('tsId', '123456789');
+    await fill('tsId', '123456');
     await fill('tsMsg', '离线测试，不会发往 QQ。');
-    assert.deepEqual(await clickWrite('#tsSend', '/api/test-send'), { kind: 'group', id: '123456789', message: '离线测试，不会发往 QQ。' });
+    assert.deepEqual(await clickWrite('#tsSend', '/api/test-send'), { kind: 'group', id: '123456', message: '离线测试，不会发往 QQ。' });
     await (await reveal('#aiNotifyKind')).selectOption('private');
     await fill('aiNotifyId', '100001');
     await fill('aiNotifyMessage', '离线提醒，不会发往 DSH。');
@@ -266,14 +266,14 @@ try {
 
     // 按会话（群 / 私聊 / 内部）明细
     const conversations = await page.textContent('#usageConversations');
-    assert.match(conversations, /group:123456789/, '按会话表应列出群会话');
+    assert.match(conversations, /group:123456/, '按会话表应列出群会话');
     assert.match(conversations, /private:100001/, '按会话表应列出私聊会话');
     assert.match(conversations, /internal:黑话学习/, '按会话表应列出内部（黑话学习）用量');
     assert.match(conversations, /¥/, '按会话表应显示花费列');
     assert.match(conversations, /未命中输入/, '按会话表应拆分缓存命中 / 未命中');
 
     // 下钻逐轮：点会话行 → 加载该会话的逐轮花费
-    await page.click('#usageConversations [data-usage-key="group:123456789"]');
+    await page.click('#usageConversations [data-usage-key="group:123456"]');
     await page.waitForFunction(() => /#\d+/.test(document.getElementById('usageTurns')?.textContent || ''));
     const turns = await page.textContent('#usageTurns');
     assert.match(turns, /#42/, '逐轮明细应显示轮次编号');
@@ -282,10 +282,10 @@ try {
     assert.match(turns, /¥/, '逐轮明细应显示每轮花费');
 
     // 会话下拉与逐轮表同步
-    assert.equal(await page.inputValue('#usageKeySelect'), 'group:123456789', '下拉框应跟随选中的会话');
+    assert.equal(await page.inputValue('#usageKeySelect'), 'group:123456', '下拉框应跟随选中的会话');
 
     // 实时流水与价目表
-    assert.match(await page.textContent('#usageRecent'), /group:123456789|private:100001/, '最近流水应列出采样');
+    assert.match(await page.textContent('#usageRecent'), /group:123456|private:100001/, '最近流水应列出采样');
     assert.match(await page.textContent('#usagePrices'), /deepseek-flash/, '价目表应列出模型单价');
   });
 

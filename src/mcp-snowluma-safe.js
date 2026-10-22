@@ -19,6 +19,10 @@ import { z } from 'zod';
 // 在 MCP 里拦会连「安全拒绝理由」都拿不到，反而让模型无法把话说清楚。
 import { SENSITIVE_RE } from './sensitive.js';
 import { serializeModelData } from './qq-model-view.js';
+// 日记不走本地文件读写：按会话隔离后，写入/读取都通过 bridge 的
+// /api/socialV2/diary/* 端点（用 x-agent-token 反查会话 key），见 src/bridge.js。
+import { addKnowledge, searchKnowledge, recentKnowledge, deleteKnowledge, pruneKnowledge, consolidateKnowledge, formatKnowledgeEntry } from './knowledge-lib.js';
+import { nowPlaying } from './music-now.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -158,15 +162,35 @@ async function agentApi(path, init = {}) {
   let body = null;
   try { body = await res.json(); } catch { body = null; }
   if (!res.ok) {
-    throw new Error(errorText(body?.error, `桥接 API HTTP ${res.status}`));
+    const error = new Error(errorText(body?.error, `桥接 API HTTP ${res.status}`));
+    error.statusCode = res.status;
+    error.body = body;
+    throw error;
   }
   // 桥接的部分端点会用 200 + {ok:false,error} 表达业务失败（例如发送被审计拦截）。
   // 不检查 body.ok 会把「被拦截」当成「发送成功」上报给模型 —— 模型据此认为消息已发出，
   // 于是不再重试也不告诉用户，是典型的静默错误。
   if (body && typeof body === 'object' && body.ok === false) {
-    throw new Error(errorText(body.error, '桥接 API 返回 ok:false（未说明原因）'));
+    const error = new Error(errorText(body.error, '桥接 API 返回 ok:false（未说明原因）'));
+    error.body = body;
+    throw error;
   }
   return body;
+}
+
+/**
+ * 发送类工具的失败文案：桥接的部分成功响应（sent/partial/stickerSkipped）
+ * 不能让模型误以为「全都失败了」而整批重发。这里把已落地的部分明确写出来。
+ */
+function agentSendErrorText(error, prefix) {
+  const body = error?.body;
+  const bits = [];
+  if (Number(body?.sent) > 0) bits.push(`已发出 ${Number(body.sent)} 条`);
+  if (body?.partial) bits.push('本次属于部分成功');
+  if (body?.stickerSkipped) bits.push('表情没有发出');
+  if (body?.stickerWarning) bits.push(`表情未发：${String(body.stickerWarning).slice(0, 120)}`);
+  const tail = bits.length ? `（${bits.join('；')}；不要重发已经发出的部分）` : '';
+  return `${prefix}：${error?.message ?? error}${tail}`;
 }
 
 /**
@@ -293,7 +317,7 @@ async function legacyReadToolAllowed() {
   return String(status?.mode ?? '') === 'closed-agent';
 }
 
-const server = new McpServer({ name: 'snowluma-safe', version: '0.2.0-r4' });
+const server = new McpServer({ name: 'snowluma-safe', version: '0.2.0-r5' });
 
 // ── 工具开关必须在**注册期**生效，而不是只在校验期 ──────────────────────────
 //
@@ -325,6 +349,9 @@ const TOOL_CONFIG_FLAGS = {
   qq_memory_query: 'memory',
   qq_memory_remove: 'memory',
   qq_memory_clear: 'memory',
+  qq_set_reminder: 'reminder',
+  qq_list_reminders: 'reminder',
+  qq_cancel_reminder: 'reminder',
   qq_slang_query: 'slangQuery',
   qq_slang_submit: 'slangSubmit',
   qq_send_voice: 'sendVoice',
@@ -340,15 +367,26 @@ const TOOL_CONFIG_FLAGS = {
   qq_list_stickers: 'listStickers',
   qq_get_sticker_image: 'getStickerImage',
   qq_send_sticker: 'sendSticker',
+  qq_send_image: 'sendImage',
+  qq_list_images: 'listImages',
   qq_collect_sticker: 'collectSticker',
   qq_get_self_image: 'getSelfImage',
   qq_sticker_note: 'stickerNote',
+  qq_sticker_remember: 'stickerRemember',
   qq_set_sticker_remark: 'setStickerRemark',
 };
 const disabledTools = [];
+// 只服务群聊的工具：`socialV2.privateOnly: true` 时直接不注册（这个 bot 只跑私聊）。
+// 为什么放注册期：这些工具（尤其 qq_list_groups / qq_get_group_members / qq_get_group_history）
+// 在桥接那边**没有**工具开关，只能在这里拦；留着就是每次请求都白送几份 schema 给模型。
+const GROUP_ONLY_TOOLS = new Set(['qq_list_groups', 'qq_get_group_members', 'qq_get_group_history', 'qq_send_group_message']);
 {
   const registerTool = server.tool.bind(server);
   server.tool = (name, ...rest) => {
+    if (cfg.socialV2?.privateOnly === true && GROUP_ONLY_TOOLS.has(name)) {
+      disabledTools.push(`${name}(privateOnly)`);
+      return undefined;
+    }
     const flag = TOOL_CONFIG_FLAGS[name];
     if (flag && cfg.socialV2?.tools?.[flag] === false) {
       disabledTools.push(`${name}(${flag})`);
@@ -652,7 +690,7 @@ server.tool(
 
 server.tool(
   'qq_send_burst',
-  '在指定 QQ 群分多条发送消息（二代仿真模式专用），桥接会按真人化随机间隔发送。暂不支持引用，需要引用请用 qq_reply。注意：数组里的每个字符串就是一条 QQ 消息，字符串内部不要用空格分隔中文短句，需要多条请用数组元素；每条消息要读起来完整，不要把同一句话拆到两条里。',
+  '在指定 QQ 群分多条发送消息（二代仿真模式专用，保留兼容；新回复优先用 qq_send_message）。一次调用算一次完整回复：桥接按真人化随机间隔逐条发出，全部发完后只进入一次整次回复的冷却。暂不支持引用，需要引用或“文字+表情”请用 qq_send_message。注意：数组里的每个字符串就是一条 QQ 消息，字符串内部不要用空格分隔中文短句，需要多条请用数组元素；每条消息要读起来完整，不要把同一句话拆到两条里。',
   {
     groupId: z.union([z.number(), z.string()]).describe('群号（必须在白名单内）'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -694,18 +732,20 @@ server.tool(
 
 server.tool(
   'qq_send_message',
-  '统一发送工具：可发一条或多条，可引用某条消息，可自定义/按字数计算条间时间差。二代仿真模式专用。注意：字符串=一条消息，数组=多条消息；每个字符串内部不要用空格分隔中文短句，需要多条请用数组元素；每条消息要读起来完整，不要把同一句话拆到两条里。只有以下情况才需要传 replyToMessageId 引用：① 你这条消息指向的人或消息并非最新一条别人的消息（也就是你在回更早的某条）；② 你连续几句话里不同消息指代的是不同的消息或不同的人。其他情况（上下文唯一、刚在接同一条最新消息）不要引用，别让对方猜，也别为了用工具而用。',
+  '统一发送工具：一次调用 = 一次完整回复。messages 可传一条或多条文字，stickerId 可选追加一张表情（QQ 收藏，或仅私聊可用的外部梗图 ext:…；表情会作为最后一条独立气泡发出）。桥接按真人节奏逐条发送，整次回复只进入一次冷却（文字、图片、表情共用同一个会话冷却，以接口返回的剩余秒数为准）。因此不要把“多条文字”或“文字+表情”拆成多次工具调用，否则第二次会撞冷却。字符串=一条消息，数组=多条消息；每个字符串内部不要用空格分隔中文短句，需要多条请用数组元素；每条消息要读起来完整，不要把同一句话拆到两条里。只有以下情况才需要传 replyToMessageId 引用：① 你这条消息指向的人或消息并非最新一条别人的消息（也就是你在回更早的某条）；② 你连续几句话里不同消息指代的是不同的消息或不同的人。其他情况（上下文唯一、刚在接同一条最新消息）不要引用，别让对方猜，也别为了用工具而用。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
     messages: z.union([z.string(), z.array(z.string()).min(1)]).describe('要发送的内容：字符串=一条；数组=分多条'),
+    stickerId: z.string().optional().describe('可选：在最后一条文字后追加一张表情（qq_list_stickers 的 id / md5 / url，或私聊的 ext: 外部梗图）。表情作为下一条独立气泡发出，整次回复仍只计一次冷却'),
+    stickerAuto: z.boolean().optional().describe('这张表情是不是你主动想配的（不是对方点名要）。主动配图会受每会话频率/去重限制；对方明确要图时传 false'),
     replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id（非零整数，可为负数，可选）'),
     atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊中用于点名某个人；与引用二选一即可，不要滥用）'),
     gapMode: z.enum(['auto', 'fixed', 'byLength']).optional().describe('auto=桥接随机；fixed=固定间隔；byLength=按字数计算'),
     gapMs: z.number().optional().describe('fixed 模式下的统一间隔（毫秒）'),
     gaps: z.array(z.number()).optional().describe('fixed 模式下逐条间隔（长度=条数-1）')
   },
-  async ({ key, token, messages, replyToMessageId, atUserId, gapMode, gapMs, gaps }) => {
+  async ({ key, token, messages, stickerId, stickerAuto, replyToMessageId, atUserId, gapMode, gapMs, gaps }) => {
     try {
       let finalMessages = messages;
       if (typeof finalMessages === 'string') {
@@ -727,13 +767,13 @@ server.tool(
       }
       const data = await agentApi('/api/socialV2/send-message', {
         method: 'POST',
-        body: JSON.stringify({ key, messages: finalMessages, replyToMessageId, atUserId: atUserId ?? null, gapMode, gapMs, gaps }),
+        body: JSON.stringify({ key, messages: finalMessages, stickerId: stickerId ? String(stickerId) : undefined, stickerAuto: stickerAuto === true, replyToMessageId, atUserId: atUserId ?? null, gapMode, gapMs, gaps }),
         headers: { 'x-agent-token': token },
         timeoutMs: 300000
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `发送失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: agentSendErrorText(error, '发送失败') }], isError: true };
     }
   }
 );
@@ -965,6 +1005,367 @@ server.tool(
 );
 
 server.tool(
+  'qq_set_reminder',
+  '设一个到点提醒：到时间后你会被唤醒一次，好把这件事说出来（例如「明天 9 点提醒他去开会」）。提醒存在本机文件里，DSH/桥接重启都不会丢；只会响一次。',
+  {
+    key: z.string().describe('会话 key，格式 private:QQ号 或 group:群号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    text: z.string().describe('到点要说的那件事，一句话（最多 200 字），例如「提醒他九点去开会」'),
+    dueAt: z.number().describe('到点时间：毫秒时间戳（当前时间见唤醒提示的【当前时间】；最多提前 60 天）')
+  },
+  async ({ key, token, text, dueAt }) => {
+    try {
+      const data = await agentApi('/api/socialV2/reminder-add', {
+        method: 'POST',
+        body: JSON.stringify({ key, text, dueAt }),
+        headers: { 'x-agent-token': token }
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `设置提醒失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_list_reminders',
+  '查看当前会话还没响的提醒（只读）。',
+  {
+    key: z.string().describe('会话 key，格式 private:QQ号 或 group:群号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）')
+  },
+  async ({ key, token }) => {
+    try {
+      const data = await agentApi(`/api/socialV2/reminder-list?key=${encodeURIComponent(key)}`, { headers: { 'x-agent-token': token } });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `查询提醒失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_cancel_reminder',
+  '取消一条还没响的提醒（需要先用 qq_list_reminders 拿到 id）。',
+  {
+    key: z.string().describe('会话 key，格式 private:QQ号 或 group:群号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    id: z.string().describe('提醒 id（qq_list_reminders 返回的 id）')
+  },
+  async ({ key, token, id }) => {
+    try {
+      const data = await agentApi('/api/socialV2/reminder-cancel', {
+        method: 'POST',
+        body: JSON.stringify({ key, id }),
+        headers: { 'x-agent-token': token }
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `取消提醒失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_write_diary',
+  '写一条你自己的日记（私密，只属于当前这个 QQ 会话，别的会话看不到）。适合记真正发生的小事、心情、和对方有关的瞬间；不要每轮都写，不要写成汇报/客服周报。一天最多 20 条、单条最多 4000 字。',
+  {
+    text: z.string().describe('日记正文，用你自己的口气写，不要写成总结或客服周报'),
+    title: z.string().optional().describe('可选短标题（最多 60 字）'),
+    mood: z.string().optional().describe('可选心情，如 开心/别扭/有点困（最多 40 字）'),
+    tags: z.array(z.string()).optional().describe('可选标签，最多 8 个（如 日常、他、群聊）'),
+    token: z.string().describe('会话令牌（唤醒提示词里的【会话令牌】）；日记按会话隔离，用它决定写进哪一本')
+  },
+  async ({ text, title, mood, tags, token }) => {
+    try {
+      const data = await agentApi('/api/socialV2/diary/write', {
+        method: 'POST',
+        body: JSON.stringify({ text, title, mood, tags }),
+        headers: { 'x-agent-token': token }
+      });
+      return {
+        content: [{
+          type: 'text',
+          text: `日记已写入：${data.day} ${data.time}${data.title ? '（' + data.title + '）' : ''}；这本今天第 ${data.entriesToday} 条。`
+        }]
+      };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `写日记失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_read_diary',
+  '读你自己的日记（只读，只读当前会话这一本）：不传 day 时读最近 n 天，传 day 读指定日期。用于保持连续性，不要整段念给别人听。',
+  {
+    n: z.number().int().min(1).max(7).optional().describe('最近几天，默认 2，最多 7'),
+    day: z.string().optional().describe('指定日期 YYYY-MM-DD；传了就只读这一天'),
+    token: z.string().describe('会话令牌（唤醒提示词里的【会话令牌】）；日记按会话隔离，用它决定读哪一本')
+  },
+  async ({ n, day, token }) => {
+    try {
+      const qs = new URLSearchParams();
+      if (n != null) qs.set('n', String(n));
+      if (day) qs.set('day', String(day));
+      const data = await agentApi(`/api/socialV2/diary/read${qs.size ? '?' + qs.toString() : ''}`, {
+        headers: { 'x-agent-token': token }
+      });
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      if (!entries.length) {
+        return { content: [{ type: 'text', text: '这本日记还是空的（或这几天没有记录）。' }] };
+      }
+      const body = entries.map((entry) => `【${entry.day}】\n${entry.text}`).join('\n\n');
+      const text = body.length > 12000 ? `${body.slice(0, 12000)}\n…（已截断）` : body;
+      return { content: [{ type: 'text', text }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `读日记失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_knowledge_add',
+  '把逛到/聊到的有用信息记进长期知识库（不是日记）。一条一个主题：标题短、正文 1–3 句写清结论和来源、打标签；别抄整篇帖子。同标题会更新而不是重复；每天最多 40 条。促销/活动/版本等时间敏感的用 expiresInDays 写几天后过期。',
+  {
+    title: z.string().describe('短标题，最多 80 字（同标题会覆盖更新）'),
+    body: z.string().describe('正文：结论/要点 + 来源，1–3 句，最多 2000 字'),
+    tags: z.array(z.string()).optional().describe('标签，最多 8 个（如 Steam、打折、操作、小黑盒）'),
+    source: z.string().optional().describe('来源，如 小黑盒/Steam 分区、实机'),
+    importance: z.number().int().min(1).max(5).optional().describe('重要度 1–5，默认 3'),
+    expiresInDays: z.number().int().min(1).max(365).optional().describe('时间敏感信息可以写几天后过期（1–365）；省略则保留原到期时间/不过期')
+  },
+  async ({ title, body, tags, source, importance, expiresInDays }) => {
+    try {
+      const saved = addKnowledge(ROOT, { title, body, tags, source, importance, expiresInDays });
+      return {
+        content: [{
+          type: 'text',
+          text: `${saved.updated ? '已更新' : '已记入'}知识库：${title}（id: ${saved.id}；共 ${saved.total} 条）`
+        }]
+      };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `记知识库失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_knowledge_search',
+  '在长期知识库里搜。聊到游戏/数码/小黑盒话题、准备发帖评论、逛某个板块前，先搜一下旧笔记，别凭空编。',
+  {
+    query: z.string().describe('关键词，如 Steam 打折、小黑盒 发帖、游戏本'),
+    limit: z.number().int().min(1).max(20).optional().describe('最多返回几条，默认 8')
+  },
+  async ({ query, limit }) => {
+    try {
+      const data = searchKnowledge(ROOT, { query, limit });
+      if (!data.entries.length) {
+        return {
+          content: [{
+            type: 'text',
+            text: `知识库里没搜到「${query}」（共 ${data.total} 条）。可以 qq_knowledge_recent 看看最近记了什么。`
+          }]
+        };
+      }
+      const body = data.entries.map(formatKnowledgeEntry).join('\n\n');
+      return {
+        content: [{
+          type: 'text',
+          text: `知识库共 ${data.total} 条，命中 ${data.matched ?? data.entries.length} 条：\n\n${body}`
+        }]
+      };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `搜知识库失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_knowledge_recent',
+  '看看长期知识库里最近记了什么（只读），适合回顾和找话题。',
+  {
+    limit: z.number().int().min(1).max(20).optional().describe('最多返回几条，默认 10')
+  },
+  async ({ limit }) => {
+    try {
+      const data = recentKnowledge(ROOT, { limit });
+      if (!data.entries.length) {
+        return { content: [{ type: 'text', text: '知识库还是空的；逛到有用的东西用 qq_knowledge_add 记一条。' }] };
+      }
+      const body = data.entries.map(formatKnowledgeEntry).join('\n\n');
+      return { content: [{ type: 'text', text: `知识库共 ${data.total} 条，最近 ${data.entries.length} 条：\n\n${body}` }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `读知识库失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_knowledge_delete',
+  '按 id 删掉一条知识库笔记（合并完旧条目时用）。id 从 qq_knowledge_search/recent 的输出里拿；不确定就别删。',
+  {
+    id: z.string().describe('要删的条目 id，如 k_mv...')
+  },
+  async ({ id }) => {
+    try {
+      const data = deleteKnowledge(ROOT, { id });
+      if (!data.deleted) {
+        return { content: [{ type: 'text', text: `没找到 id ${id}，没删。` }] };
+      }
+      return { content: [{ type: 'text', text: `已删除「${data.entry.title}」，知识库剩 ${data.remaining} 条。` }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `删知识库条目失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_knowledge_prune',
+  '清理过期和低价值陈旧笔记：删掉到期时间已过的，以及 180 天以上没更新且重要度 ≤2 的；正常笔记不动。每周整理或看到过期时用。',
+  {},
+  async () => {
+    try {
+      const data = pruneKnowledge(ROOT, {});
+      if (!data.removed.length) {
+        return { content: [{ type: 'text', text: `没有需要清理的，知识库共 ${data.remaining} 条。` }] };
+      }
+      const expired = data.removed.filter((item) => item.reason === 'expired').length;
+      const stale = data.removed.length - expired;
+      const detail = data.removed.map((item) => `- [${item.reason}] ${item.title}`).join('\n');
+      return {
+        content: [{
+          type: 'text',
+          text: `清理完成：过期 ${expired} 条、低价值陈旧 ${stale} 条；剩 ${data.remaining} 条。\n${detail}`
+        }]
+      };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `清理知识库失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_knowledge_consolidate',
+  '每周整理时先看：列出可能重复的组、已过期和低价值陈旧的条目（只读，不改）。真正同主题的再合并：qq_knowledge_add 写一条新的，qq_knowledge_delete 删旧 id；只是有点像的别硬合。',
+  {
+    limit: z.number().int().min(1).max(20).optional().describe('最多返回几组，默认 10')
+  },
+  async ({ limit }) => {
+    try {
+      const data = consolidateKnowledge(ROOT, { maxClusters: limit });
+      const lines = [`知识库共 ${data.total} 条；过期待清 ${data.expired.length} 条，低价值陈旧 ${data.stale.length} 条。`];
+      if (data.clusters.length) {
+        lines.push('', `可能重复的组（标题相似度 ≥ ${data.threshold.toFixed(2)}）：`);
+        data.clusters.forEach((cluster, index) => {
+          const items = cluster.entries
+            .map((entry) => `「${entry.title}」(${entry.id}${entry.tags?.length ? ` #${entry.tags.join(' #')}` : ''})`)
+            .join(' / ');
+          lines.push(`${index + 1}. ${items}`);
+        });
+      } else {
+        lines.push('', '没发现明显重复的组。');
+      }
+      if (data.expired.length) lines.push('', `已过期：${data.expired.map((entry) => entry.title).join('、')}`);
+      if (data.stale.length) lines.push('', `低价值陈旧：${data.stale.map((entry) => entry.title).join('、')}`);
+      lines.push('', '处理建议：真正同主题的合并成一条（qq_knowledge_add 新标题），再 qq_knowledge_delete 旧 id；过期/陈旧用 qq_knowledge_prune 清。');
+      return { content: [{ type: 'text', text: lines.join('\n') }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `整理预览失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_phone_extend',
+  '手机时间（20:00 那 30 分钟）想继续时用：自己决定延长几分钟，不用问主人。每次 1–30 分钟，总共最多 60 分钟；不调用就按 30 分钟收尾。',
+  {
+    minutes: z.number().int().min(1).max(30).describe('延长几分钟（1–30）'),
+  },
+  async ({ minutes }) => {
+    try {
+      const file = path.join(ROOT, 'state', 'phone-session.json');
+      let cur = {};
+      try { cur = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+      const now = Date.now();
+      const base = Math.max(now, Number(cur.extendUntil) || 0);
+      const extendUntil = base + minutes * 60000;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({
+        extendUntil,
+        extendedBy: minutes,
+        updatedAt: now,
+        source: 'bot',
+      }, null, 2), 'utf8');
+      const when = new Date(extendUntil).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+      return { content: [{ type: 'text', text: `已延长 ${minutes} 分钟，新的手机时间结束时间约 ${when}。继续玩；到点会再提醒收尾。` }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `延长失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_list_images',
+  '列出允许发送的图片目录里有哪些图片（只读，只返回文件名/大小/时间，不含完整路径）。发图前先用它看看有什么。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    limit: z.number().int().min(1).max(200).optional().describe('最多返回几张，默认 100')
+  },
+  async ({ key, token, limit }) => {
+    try {
+      const q = new URLSearchParams({ key });
+      if (limit) q.set('limit', String(limit));
+      const data = await agentApi(`/api/socialV2/list-images?${q.toString()}`, { headers: { 'x-agent-token': token } });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `列出图片失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_send_image',
+  '发一张图片到当前会话（群/私聊均可）。path 传 qq_list_images 里的文件名；messageId 传聊天里收到的图片（转发/重发）；caption 可选，会和图片在同一条气泡里。一条消息只能一张图；图片发送占用整次回复的冷却（默认私聊 30 秒、群聊 2 分钟，以接口返回的剩余秒数为准），发完图后不要再补文字/表情，等冷却结束。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    path: z.string().optional().describe('允许目录里的图片文件名（先用 qq_list_images 查）'),
+    messageId: z.string().optional().describe('要转发/重发的聊天图片 messageId（与 path 二选一）'),
+    caption: z.string().max(200).optional().describe('可选：同一气泡里的配文（最多 200 字）'),
+    replyToMessageId: z.string().optional().describe('可选：引用回复的消息 id'),
+    atUserId: z.string().optional().describe('可选：@ 的 QQ 号（私聊不要传）')
+  },
+  async ({ key, token, path, messageId, caption, replyToMessageId, atUserId }) => {
+    try {
+      const data = await agentApi('/api/socialV2/send-image', {
+        method: 'POST',
+        body: JSON.stringify({ key, path: path || '', messageId: messageId || '', caption: caption || '', replyToMessageId, atUserId }),
+        headers: { 'x-agent-token': token }
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `发送图片失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_music_now',
+  '读取本机 QQ 音乐当前播放的歌曲（只读）：歌名、歌手、专辑、播放状态与进度。想知道对方在听什么、或聊到歌时用；不要每轮都报歌名。没有歌词，不要编造歌词。',
+  {},
+  async () => {
+    try {
+      const data = await nowPlaying();
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `读取 QQ 音乐失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
   'qq_slang_query',
   '查看当前已确认的群聊黑话/梗/网络表达（只读）。返回已确认词条列表和格式化黑话表；遇到不熟悉的词可先查这里，再决定是否搜索/使用。',
   {
@@ -1052,15 +1453,18 @@ if (cfg.socialV2?.tools?.getImages !== false) {
 if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.listStickers !== false) {
   server.tool(
     'qq_list_stickers',
-    '查看 QQ 账号上已收藏的表情包（自定义表情）列表：包含 emoji_id、备注 desc、本地笔记 localNote、标签 tags、使用次数等。可通过 query 按备注/笔记/标签搜索；无备注的表情可以先调用 qq_get_sticker_image 看图理解，再用 qq_sticker_note 记下含义。刚新增/删除表情后如需立即同步，请传 refresh=true。',
+    '查看可用表情库：QQ 账号上的收藏表情（备注 desc、本地笔记 localNote、标签 tags、使用次数）+（仅私聊）外部梗图库。可传 query 按备注/笔记/标签/梗图文案搜索；无备注的 QQ 表情可先用 qq_get_sticker_image 看图理解，再用 qq_sticker_note 记含义。刚新增/删除收藏表情后如需立即同步，请传 refresh=true。外部梗图 id 形如 ext:xxxxxxxxxxxx，只在私聊出现；群聊只返回 QQ 收藏。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-      query: z.string().optional().describe('可选搜索词，按备注/本地笔记/标签/用法过滤'),
-      count: z.number().optional().describe('最多返回条数，默认 48，受 socialV2.sticker.maxListCount 配置上限约束（当前通常 100）'),
+      query: z.string().optional().describe('可选搜索词，按备注/本地笔记/标签/用法/外部梗图文案过滤'),
+      emotion: z.string().optional().describe('可选情绪，如 安慰/开心/无语/生气/可爱/讨饭；外部梗图会按情绪排序'),
+      character: z.string().optional().describe('可选角色，如 DeepSeek娘/AI娘化/Claude娘；外部梗图按角色加权，不硬过滤'),
+      source: z.enum(['all', 'qq', 'ext']).optional().describe('all=QQ+外部（默认，外部仅私聊）；qq=只看收藏；ext=只看外部梗图'),
+      count: z.number().optional().describe('最多返回条数，默认 48，受 socialV2.sticker.maxListCount 配置上限约束'),
       refresh: z.boolean().optional().describe('是否强制从 QQ 重新同步收藏表情，默认 false（走缓存）')
     },
-    async ({ key, token, query, count, refresh }) => {
+    async ({ key, token, query, count, refresh, source, emotion, character }) => {
       try {
         // 强制同步走 POST：GET 上的 refresh 参数会让「读接口」产生写副作用
         // （真的去问 OneBot 拉收藏表情并落盘 state/stickers.json），
@@ -1068,7 +1472,16 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.listSticker
         const data = await agentApi('/api/socialV2/sticker-list', {
           method: 'POST',
           headers: { 'x-agent-token': token },
-          body: JSON.stringify({ key, query: query ? String(query) : '', count, refresh: refresh === true, token })
+          body: JSON.stringify({
+            key,
+            query: query ? String(query) : '',
+            count,
+            refresh: refresh === true,
+            source: source || 'all',
+            emotion: emotion || '',
+            character: character || '',
+            token
+          })
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -1081,11 +1494,11 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.listSticker
 if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.getStickerImage !== false) {
   server.tool(
     'qq_get_sticker_image',
-    '获取指定收藏表情的图片内容并直接以图像返回给模型（视觉模型可“看懂”）。当 qq_list_stickers 返回的表情 desc/localNote 为空、或你想确认表情实际长什么样时调用。stickerId 可用 qq_list_stickers 返回的 id / md5 / url。',
+    '获取指定表情的图片内容并直接以图像返回给模型（视觉模型可“看懂”）。当 qq_list_stickers 返回的表情 desc/localNote 为空、或你想确认表情实际长什么样时调用。stickerId 可用 qq_list_stickers 返回的 QQ 收藏 id / md5 / url，或私聊的外部梗图 ext:xxxxxxxxxxxx。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-      stickerId: z.string().describe('表情标识：emoji_id / md5 / 图片 URL（来自 qq_list_stickers）')
+      stickerId: z.string().describe('表情标识：QQ 收藏的 emoji_id / md5 / 图片 URL，或私聊的外部梗图 ext:xxxxxxxxxxxx（来自 qq_list_stickers）')
     },
     async ({ key, token, stickerId }) => {
       try {
@@ -1109,25 +1522,26 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.getStickerI
 if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.sendSticker !== false) {
   server.tool(
     'qq_send_sticker',
-    '在指定会话发送一个 QQ 收藏表情包（自定义表情）。stickerId 用 qq_list_stickers 返回的 id / md5 / url。注意：一条消息只能是一张表情，不能在同一气泡里附带文字；想说的话请先用 qq_send_message / qq_reply 作为单独气泡发送，再单独发这张表情。需要引用/点名时可用 replyToMessageId / atUserId（群聊）。真人偶尔用表情包很自然，但别刷屏。',
+    '在指定会话单独发一张表情：stickerId 可以是 qq_list_stickers 返回的 QQ 收藏 id / md5 / url，也可以是仅私聊可用的外部梗图 ext:xxxxxxxxxxxx。注意：一条消息只能是一张表情，不能在同一气泡里附带文字；如果既想说话又想配表情，优先用 qq_send_message 的 messages 数组 + stickerId，一次把文字和表情发完。文字、图片、表情共用同一个会话冷却——文字刚发过再单独发表情会撞冷却，不要把它当成独立额度；别连续刷。需要引用/点名时可用 replyToMessageId / atUserId（群聊；外部梗图不支持 @）。真人偶尔用表情包很自然。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-      stickerId: z.string().describe('表情标识：emoji_id / md5 / 图片 URL（来自 qq_list_stickers）'),
+      stickerId: z.string().describe('表情标识：QQ 收藏的 emoji_id / md5 / 图片 URL，或私聊的外部梗图 ext:xxxxxxxxxxxx（来自 qq_list_stickers）'),
+      stickerAuto: z.boolean().optional().describe('这张表情是不是你主动想发的（不是对方点名要）。主动配图会受每会话频率/去重限制；对方明确要图时传 false'),
       replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id（非零整数，可为负数，可选）'),
-      atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊中可选，私聊不可用）')
+      atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊中可选，私聊不可用；外部梗图不支持 @）')
     },
-    async ({ key, token, stickerId, replyToMessageId, atUserId }) => {
+    async ({ key, token, stickerId, stickerAuto, replyToMessageId, atUserId }) => {
       try {
         const data = await agentApi('/api/socialV2/send-sticker', {
           method: 'POST',
-          body: JSON.stringify({ key, stickerId: String(stickerId), replyToMessageId, atUserId: atUserId ?? null }),
+          body: JSON.stringify({ key, stickerId: String(stickerId), stickerAuto: stickerAuto === true, replyToMessageId, atUserId: atUserId ?? null }),
           headers: { 'x-agent-token': token },
           timeoutMs: 300000
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
-        return { content: [{ type: 'text', text: `发送表情失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: agentSendErrorText(error, '发送表情失败') }], isError: true };
       }
     }
   );
@@ -1136,24 +1550,48 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.sendSticker
 if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.collectSticker !== false) {
   server.tool(
     'qq_collect_sticker',
-    '收藏当前会话里别人发的一张表情/图片到你的 QQ 收藏表情，并可写一句简短备注（如“好图偷了，兄弟”）。messageId 用 qq_get_unread_messages / qq_get_recent_messages 返回的 messageId 或 seq。注意：不要频繁收藏，只在真的觉得有意思/好用/戳中你时才偷图；收藏后你可以在 qq_list_stickers 里看到并继续使用。',
+    '收藏当前会话里别人发的一张表情/图片到你的 QQ 收藏表情，并写一句简短备注/品味笔记。messageId 用 qq_get_unread_messages / qq_get_recent_messages 返回的 messageId 或 seq。remark 是给这张图看的备注（最多 20 字，会进表情库）；note 是为什么想收、哪里好（最多 120 字，会进你的「表情品味」画像，帮助下一次选图）。注意：不要频繁收藏，只在真的觉得有意思/好用/戳中你时才偷图；收藏后你可以在 qq_list_stickers 里看到并继续使用。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
       messageId: z.string().describe('要收藏的那条消息的 messageId 或 seq（来自 qq_get_unread_messages / qq_get_recent_messages）'),
-      remark: z.string().optional().describe('简短备注，最多 20 字，例如“好图偷了，兄弟”')
+      remark: z.string().optional().describe('给这张图的备注，最多 20 字，例如“好图偷了，兄弟”'),
+      note: z.string().optional().describe('品味笔记：为什么想收/哪里好，最多 120 字；会写进表情品味画像')
     },
-    async ({ key, token, messageId, remark }) => {
+    async ({ key, token, messageId, remark, note }) => {
       try {
         const data = await agentApi('/api/socialV2/collect-sticker', {
           method: 'POST',
-          body: JSON.stringify({ key, messageId: String(messageId), remark: remark || '' }),
+          body: JSON.stringify({ key, messageId: String(messageId), remark: remark || '', note: note || '' }),
           headers: { 'x-agent-token': token },
           timeoutMs: 60000
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
         return { content: [{ type: 'text', text: `收藏表情失败：${error?.message ?? error}` }], isError: true };
+      }
+    }
+  );
+}
+
+if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.stickerTaste !== false) {
+  server.tool(
+    'qq_sticker_taste',
+    '查看你的「表情品味」画像：你喜欢什么、不喜欢什么、收藏过哪些图、最近写下的品味笔记，以及今天还能收藏几张。想挑图/偷图前不确定自己的偏好时看一眼；不要把它当成人设朗读给用户。',
+    {
+      key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+      token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）')
+    },
+    async ({ key, token }) => {
+      try {
+        const q = new URLSearchParams({ key: String(key) });
+        const data = await agentApi(`/api/socialV2/sticker-taste?${q.toString()}`, {
+          headers: { 'x-agent-token': token },
+          timeoutMs: 30000
+        });
+        return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      } catch (error) {
+        return { content: [{ type: 'text', text: `获取表情品味失败：${error?.message ?? error}` }], isError: true };
       }
     }
   );
@@ -1268,6 +1706,31 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.stickerNote
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
         return { content: [{ type: 'text', text: `记录表情备注失败：${error?.message ?? error}` }], isError: true };
+      }
+    }
+  );
+}
+
+if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.sticker?.memory?.enabled !== false && cfg.socialV2?.tools?.stickerRemember !== false) {
+  server.tool(
+    'qq_sticker_remember',
+    '记住一张图片/表情到底是什么（本地图片记忆）。消息里的图片/表情标签后面会带 id=xxxxxxxxxxxx（图片内容哈希）；你看懂这张图之后，用这个工具记一句含义，之后同一张图再出现就只显示 `[表情3 id=xxx（已记忆：…）]` 的文字摘要，不再把图送给你看，省视觉 token。只记真正有信息量的（梗图、常用反应、要表达的情绪、某人的固定表情），一张一句；看不懂就别记，别瞎猜。对同一个 id 再记一次会覆盖旧含义。',
+    {
+      key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+      token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+      hash: z.string().describe('消息里图片/表情标签中 id= 后面的十六进制串，例如 a1b2c3d4e5f6'),
+      note: z.string().describe('一句话含义/用法，最多 160 字（会被未来的自己看到，写客观清楚）')
+    },
+    async ({ key, token, hash, note }) => {
+      try {
+        const data = await agentApi('/api/socialV2/sticker-remember', {
+          method: 'POST',
+          body: JSON.stringify({ key, hash: String(hash).trim(), note: String(note) }),
+          headers: { 'x-agent-token': token }
+        });
+        return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      } catch (error) {
+        return { content: [{ type: 'text', text: `记录图片记忆失败：${error?.message ?? error}` }], isError: true };
       }
     }
   );

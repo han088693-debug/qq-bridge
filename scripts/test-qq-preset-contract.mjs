@@ -14,7 +14,12 @@ const prefix = persona?.config?.prefix ?? '';
 test('reserved2 YAML resolves to the expected persona and template variables', () => {
   assert.equal(persona?.name, '@deepseek-ai/dsh-persona');
   assert.match(prefix, /\{\{model\}\}/);
-  assert.match(persona.config.suffix, /\{\{cwd\}\}/);
+  // DSH 0.2.1 的 agent loop 只注册 provider / model 两个提示词变量；引用别的变量
+  // （尤其是 0.2.0 时代的 {{cwd}}）会让装配在模型请求前抛 unknown prompt variable。
+  const variables = [...`${prefix}\n${persona.config.suffix ?? ''}`.matchAll(/\{\{([^{}]*)\}\}/g)]
+    .map((match) => match[1]);
+  assert.deepEqual([...new Set(variables)], ['model'], 'preset 只能引用已注册的 {{model}}');
+  assert.equal(persona.config.suffix ?? '', '', 'DSH 0.2.1 不再注册 {{cwd}}，persona.suffix 必须留空');
   assert.equal(Object.hasOwn(persona.config, 'text'), false);
 });
 
@@ -68,7 +73,8 @@ test('pre-reply quiet checks, waiting for replies and pre-sleep observation have
 test('social autonomy and visual, forwarding, sticker and web capabilities remain described', () => {
   for (const text of [
     '【反 AI 味：拒绝有求必应】', '【保持主体性】', '【学习群友策略】',
-    '【不要当群管家/主持人】', '普通对话默认 1 条，最多 2 条', '不要用空格断句',
+    '【不要当群管家/主持人】', '普通对话默认 1 条，最多 2~3 条', '不要用空格断句',
+    '一次调用就是一次完整回复', 'stickerId', '整批发完才开始冷却',
     '不会自动发送到 QQ', 'qq_get_message_images', 'qq_get_forward_msg', 'nestedForwardIds',
     'qq_send_poke', 'qq_list_stickers', 'qq_get_sticker_image', 'qq_send_sticker',
     'qq_collect_sticker', 'qq_sticker_note', 'qq_get_self_image',

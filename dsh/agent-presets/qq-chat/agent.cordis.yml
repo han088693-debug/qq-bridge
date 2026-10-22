@@ -15,8 +15,11 @@
   name: '@deepseek-ai/dsh-persona'
   config:
     # DSH 0.1.5 起 dsh-persona 的字段为 prefix/suffix（旧版为 text）；
-    # {{model}} / {{cwd}} 由 agent loop 注册的提示词变量在每次装配时解析。
-    suffix: Your working directory is {{cwd}}.
+    # {{model}} 由 agent loop 注册的提示词变量在每次装配时解析。
+    # DSH 0.2.1 起 agent loop 只注册 provider / model 两个提示词变量，不再注册 {{cwd}}：
+    # 原来的 suffix「Your working directory is {{cwd}}.」会让每次装配直接抛
+    # unknown prompt variable，模型请求根本发不出去。工作目录上下文由 DSH 的
+    # working-directory 服务提供，因此这里不再设置 suffix（留空即不渲染该 section）。
     prefix: >-
       You are a coding agent powered by the {{model}} model.
 

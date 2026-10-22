@@ -13,6 +13,34 @@ import { StringDecoder } from 'node:string_decoder';
 
 const dnsLookup = dns.promises.lookup;
 
+// 本机代理（Clash/V2Ray 等）的 fake-IP 模式会把公网域名解析到 198.18.0.0/15
+// （RFC 2544 基准测试段，不是真实内网）。SSRF 防护默认把整段当内网拒绝，
+// 于是腾讯图片/表情 CDN 全部报「域名解析到内网/本机地址，已阻止」。
+// 这里只对**腾讯媒体 CDN 的域名**放行 fake-IP；其它任何域名解析到 198.18/15 仍然拒绝。
+const PROXY_FAKE_IP_SUFFIXES = ['.qq.com', '.qq.com.cn', '.qpic.cn', '.gtimg.cn'];
+
+/** 是否为代理 fake-IP 段（IPv4 198.18.0.0/15 或 IPv6 2001:2::/48）。 */
+export function isProxyFakeIp(ip) {
+  const raw = String(ip || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const family = net.isIP(raw);
+  if (family === 4) {
+    const [a, b] = raw.split('.').map(Number);
+    return a === 198 && b >= 18 && b <= 19;
+  }
+  if (family === 6) {
+    // 代理（Clash fake-IP）还会给 AAAA 返回 2001:2::/48（RFC 5180 基准测试段）。
+    return raw.startsWith('2001:2:');
+  }
+  return false;
+}
+
+/** 是否属于允许 fake-IP 的腾讯媒体 CDN 域名（按标签边界匹配，避免 evilqq.com 混入）。 */
+export function isTrustedMediaHost(host) {
+  const h = String(host || '').toLowerCase().replace(/\.$/, '');
+  if (!h) return false;
+  return PROXY_FAKE_IP_SUFFIXES.some((suffix) => h === suffix.slice(1) || h.endsWith(suffix));
+}
+
 function withTimeout(promise, ms, label) {
   let timer;
   const timeout = new Promise((_, reject) => {
@@ -151,9 +179,10 @@ export async function resolveSafeAddresses(hostname) {
   }
   if (!addresses.length) throw new Error('域名没有解析结果');
   for (const { address } of addresses) {
-    if (isPrivateIp(address)) {
-      throw new Error('域名解析到内网/本机地址，已阻止');
-    }
+    if (!isPrivateIp(address)) continue;
+    // 代理 fake-IP：只对腾讯媒体 CDN 域名放行；其它域名仍按内网拒绝。
+    if (isProxyFakeIp(address) && isTrustedMediaHost(h)) continue;
+    throw new Error('域名解析到内网/本机地址，已阻止');
   }
   const ordered = orderAddresses(addresses);
   return ordered.length ? ordered : [addresses[0].address];

@@ -180,9 +180,15 @@ console.log('## qq-bridge 语音系统：控制台与 preset');
 
 console.log('## 文档');
 {
-  const voice = read(path.join('docs', 'guides', 'VOICE.md'));
-  for (const needle of ['图形界面', 'voice-gui.mjs', 'voice-cli.mjs', '默认是关的', '发语音-图形界面.cmd']) {
-    ok(voice.includes(needle), 'docs/guides/VOICE.md 提到「' + needle + '」');
+  // VOICE.md 是随「独立发语音工具」一起搬去 ../voice-tool/ 的说明文档；
+  // 本仓库只保留共享内核。工具不在时这份文档也不该在这里，跳过而不是判失败。
+  if (exists(path.join('docs', 'guides', 'VOICE.md'))) {
+    const voice = read(path.join('docs', 'guides', 'VOICE.md'));
+    for (const needle of ['图形界面', 'voice-gui.mjs', 'voice-cli.mjs', '默认是关的', '发语音-图形界面.cmd']) {
+      ok(voice.includes(needle), 'docs/guides/VOICE.md 提到「' + needle + '」');
+    }
+  } else {
+    skipVoiceTool('docs/guides/VOICE.md 的入口/默认关闭说明（文档随独立工具搬到了 ../voice-tool/）');
   }
   const readme = read('README.md');
   ok(readme.includes('voice-gui.mjs') && readme.includes('voice-cli.mjs'), 'README 含两个语音工具的入口说明');

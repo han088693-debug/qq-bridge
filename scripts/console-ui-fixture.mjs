@@ -64,7 +64,7 @@ function usageConversationFixture(key, buckets, cost, turns, steps, unattributed
 
 function usageSummaryFixture() {
   const conversations = [
-    usageConversationFixture('group:123456789', { cacheMiss: 41230, cacheHit: 1284000, cacheWrite: 0, output: 18420, reasoning: 0 }, 0.2886, 42, 231),
+    usageConversationFixture('group:123456', { cacheMiss: 41230, cacheHit: 1284000, cacheWrite: 0, output: 18420, reasoning: 0 }, 0.2886, 42, 231),
     usageConversationFixture('private:100001', { cacheMiss: 8600, cacheHit: 210400, cacheWrite: 0, output: 3900, reasoning: 0 }, 0.0467, 9, 48),
     usageConversationFixture('internal:黑话学习', { cacheMiss: 2200, cacheHit: 18000, cacheWrite: 0, output: 900, reasoning: 0 }, 0.0075, 3, 11),
   ];
@@ -179,7 +179,7 @@ function usageSeriesFixture(hoursRaw) {
       turns,
       steps,
       tier: tierOfBucket(t),
-      keys: steps > 0 ? ['group:123456789'] : [],
+      keys: steps > 0 ? ['group:123456'] : [],
     });
   }
   const totals = buckets.reduce((acc, b) => ({
@@ -209,7 +209,7 @@ function usageSeriesFixture(hoursRaw) {
 }
 
 function usageTurnsFixture(key) {
-  const target = key || 'group:123456789';
+  const target = key || 'group:123456';
   const base = Date.parse(timestamp);
   const rows = [];
   for (let i = 0; i < 6; i += 1) {
@@ -264,7 +264,7 @@ function usageRecentFixture() {
   for (let i = 0; i < 8; i += 1) {
     rows.push({
       time: base - i * 45_000,
-      key: i % 3 === 2 ? 'private:100001' : 'group:123456789',
+      key: i % 3 === 2 ? 'private:100001' : 'group:123456',
       sessionId: 'fixture-session',
       turn: 42 - Math.floor(i / 4),
       step: 1 + (i % 4),
@@ -299,9 +299,9 @@ export function makeFixtureState() {
     },
     roleInjectMax: 6000,
     dshEffort: 'max',
-    whitelist: { allow: { groups: [123456789, 100003], private: [100001] }, deny: { groups: [], private: [] }, ownerQQ: '100001' },
+    whitelist: { allow: { groups: [123456, 100003], private: [100001] }, deny: { groups: [], private: [] }, ownerQQ: '100001' },
     sessions: [
-      { key: 'group:123456789', sessionId: 'demo-community-20260920', owner: false },
+      { key: 'group:123456', sessionId: 'demo-community-20260920', owner: false },
       { key: 'group:100003', sessionId: 'demo-development-20260920', owner: false },
       { key: 'private:100001', sessionId: 'demo-owner-20260920', owner: true },
     ],
@@ -317,7 +317,7 @@ export function makeFixtureState() {
       proactiveIdleThresholdMs: 1800000, proactiveCheckMinMs: 300000,
       proactiveCheckMaxMs: 900000, proactiveProbability: 0.2,
     },
-    socialStates: { 'group:123456789': { phase: 'active' }, 'group:100003': { phase: 'idle' } },
+    socialStates: { 'group:123456': { phase: 'active' }, 'group:100003': { phase: 'idle' } },
     v2: { enabled: true, agentPreset: 'qq-chat-v2', provideRecommendations: true, tools: {} },
     // 会话初始提示词（离线示例）：整段内容都是虚构的演示文本。
     initPrompt: '离线示例：这是一个演示用的群聊环境说明，不会写进任何真实配置。',
@@ -332,8 +332,8 @@ export function makeFixtureState() {
     // （真实场景：Windows 上未以管理员身份运行桥接时就是这个状态）。
     hardenStateDir: false,
     toolLog: [
-      { time: timestamp, key: 'group:123456789', tool: 'qq_get_recent_messages', type: 'call', args: JSON.stringify({ key: 'group:123456789', limit: 20 }) },
-      { time: timestamp, key: 'group:123456789', tool: 'qq_get_recent_messages', type: 'result', ok: true },
+      { time: timestamp, key: 'group:123456', tool: 'qq_get_recent_messages', type: 'call', args: JSON.stringify({ key: 'group:123456', limit: 20 }) },
+      { time: timestamp, key: 'group:123456', tool: 'qq_get_recent_messages', type: 'result', ok: true },
     ],
     feedback: [{ time: timestamp, level: 'info', message: '这是离线演示反馈。' }],
   };
@@ -376,7 +376,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
       }
       if (method === 'GET') {
         switch (path) {
-          case '/api/status': return json({ ok: true, dshReady: true, mode: state.mode, role: state.role, roleMode: state.roleMode, closedAgentPreset: state.closedAgentPreset, ownerQQ: state.whitelist.ownerQQ, allowGroups: state.whitelist.allow.groups, allowPrivate: state.whitelist.allow.private, activity: '[08:30:00] 演示桥接已连接\n[08:30:12] group:123456789 · 已处理一条消息\n[08:30:20] 二代社交助手正在运行\n以上均为离线模拟数据。' });
+          case '/api/status': return json({ ok: true, dshReady: true, mode: state.mode, role: state.role, roleMode: state.roleMode, closedAgentPreset: state.closedAgentPreset, ownerQQ: state.whitelist.ownerQQ, allowGroups: state.whitelist.allow.groups, allowPrivate: state.whitelist.allow.private, activity: '[08:30:00] 演示桥接已连接\n[08:30:12] group:123456 · 已处理一条消息\n[08:30:20] 二代社交助手正在运行\n以上均为离线模拟数据。' });
           case '/api/presets': return json({ presets: [{ id: 'qq-chat-v2', trust: 'user' }, { id: 'qq-chat', trust: 'user' }] });
           case '/api/roles': return json({
             roles: state.roles.slice(),
@@ -448,8 +448,8 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           });
           case '/api/whitelist': return json(state.whitelist);
           case '/api/sessions': return json({ sessions: state.sessions });
-          case '/api/pending': return json({ pending: [{ key: 'group:123456789', kind: 'approval', toolName: '演示工具', reason: '等待管理员确认（离线示例）' }] });
-          case '/api/social': return json({ config: state.social, states: state.socialStates, pendingSummaries: { 'group:123456789': 2 } });
+          case '/api/pending': return json({ pending: [{ key: 'group:123456', kind: 'approval', toolName: '演示工具', reason: '等待管理员确认（离线示例）' }] });
+          case '/api/social': return json({ config: state.social, states: state.socialStates, pendingSummaries: { 'group:123456': 2 } });
           case '/api/socialV2/config': return json({ ok: true, config: state.v2 });
           case '/api/socialV2/activity': return json({ ok: true, paused: state.paused });
           case '/api/socialV2/tool-log': return json({ ok: true, entries: state.toolLog });
@@ -465,7 +465,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
                 maxChars: 2000,
                 writable: true,
                 entries: state.initPrompt
-                  ? [{ key: 'group:123456789', chars: String(state.initPrompt).length, updatedAt: Date.now(), preview: String(state.initPrompt).slice(0, 80) }]
+                  ? [{ key: 'group:123456', chars: String(state.initPrompt).length, updatedAt: Date.now(), preview: String(state.initPrompt).slice(0, 80) }]
                   : []
               });
             }
@@ -478,7 +478,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           case '/api/voice/list':
           case '/api/socialV2/voices': return json({
             ok: true,
-            key: url.searchParams.get('key') || 'group:123456789',
+            key: url.searchParams.get('key') || 'group:123456',
             count: 2,
             voices: [
               { name: '演示-问候.mp3', ok: true, bytes: 20480, detail: '2秒 · 20.0 KB · mp3 · 24.0kHz · 单声道', seconds: 2 },

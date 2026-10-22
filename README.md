@@ -10,7 +10,7 @@
 
 把 QQ 消息接入 DSH agent：QQ 好友/群发来的消息会变成 DSH 会话里的用户消息，agent 的回复（含提问、工具审批）会发回 QQ。
 
-> ⚠️ **当前版本 `v0.2.0-r4`，适配 DSH 0.2.0-rc.2**（在该版本上逐项实测：`npm run verify:adaptation`）。
+> ⚠️ **当前版本 `v0.2.0-r5`，适配 DSH 0.2.0-rc.2 / 0.2.1**（在 0.2.0-rc.2 上逐项实测：`npm run verify:adaptation`；0.2.1 的提示词变量变动见适配文档附录 K.6）。
 > 鉴权用 `~/.dsh` 里持久化的浏览器会话签名密钥**离线铸造 Cookie** —— DSH 0.1.7 起进程启动 token
 > 只存在于内存、不再落盘，旧版「从 guard 日志里读 token」的方式已失效。agent preset 是 DSH 0.1.7 起的
 > `@deepseek-ai/dsh-agent-preset` Cordis 行（`~/.dsh/.agent-presets/` 目录机制已废）。协议代次
@@ -31,10 +31,16 @@
 >
 > 逐条改动说明见 [docs/guides/DSH_020_ADAPTATION.md](docs/guides/DSH_020_ADAPTATION.md)。
 >
-> **r4 主要改动**：QQ 表情包/动图链路（表情 CDN 优先、`emoji_id` 兜底、DNS 多地址故障切换）、
-> 联网搜索改用与 DSH 同源的 DeepSeek 搜索（Bing 仅兜底）、`qq_wait_for_messages` 改 5 分钟长轮询、
-> 控制台切模式被 5 秒轮询改回去、回合永久「繁忙」、机器人身份未注入等 issue 修复，外加一轮整体体检。
-> 逐条见 [**Release v0.2.0-r4**](https://github.com/Derpyu520/qq-bridge/releases/tag/v0.2.0-r4)。
+> **r5 主要改动**（目前最大的一版）：QQ 侧统一成 `qq_send_message` 一次调用（多条文字 /
+> 文字+表情 / 引用，整批只算一次冷却，支持部分成功），配套发送去重、按会话的策略覆盖和
+> 出站「人味」过滤；表情与图片链路加外部图库、按内容哈希的记忆、品味画像、会话额度、发图白名单；
+> 记忆侧加入跨会话「人」维度记忆、按会话日记、长期知识库、说话风格学习/记忆整理/热榜简报；
+> 唤醒提示瘦身成按需注入人设卡（省 token）并汇总日记、提醒、热榜、跨会话记忆与节假日；
+> 新增提醒、听歌、本地语音转写、QQ 空间，以及 owner 私聊 `!!` 的开发指令通道（完整本地工具会话）；
+> 新增插件宿主契约与三个内置插件、控制台「人味仪表盘」；`qq-chat-v2` 预设重写（反 AI 味 2.0、
+> 工具白名单扩充、DSH 0.2.1 的 `{{cwd}}` 适配）并补了通用角色卡（含真实账号/相处细节的个人卡只留本机，不入库）、15 个测试脚本。
+> 逐条见 [**Release v0.2.0-r5**](https://github.com/Derpyu520/qq-bridge/releases/tag/v0.2.0-r5)；
+> （r4 的表情包/逐地址故障切换/DSH 同源联网搜索等见 [Release v0.2.0-r4](https://github.com/Derpyu520/qq-bridge/releases/tag/v0.2.0-r4)）。
 >
 > 默认分支 `main` **就是**本版本，`git clone` 直接拿到，无需切换分支。
 
@@ -228,6 +234,13 @@ npm start          # 或双击 start.bat（守护模式：崩溃自动重启，�
 npm run test:audit
 ```
 
+发布前再跑一遍隐私闸门（扫 tracked 文件，命中或扫描截断都会 exit 1）：
+
+```bash
+npm run test:privacy      # 扫描器自测（假号/假路径必命中、截断必失败）
+npm run privacy-scan      # 实际扫描
+```
+
 reserved2 的 token 开销优化、消息水位协议、升级及回退说明（该专项分析为本地文档，未随仓库发布。）专项离线回归可运行 `npm run test:token`，已包含在上面的完整回归中。
 
 控制台「令牌与花费」看板的账本与价目表回归（峰谷分时、幂等折叠、基线合并、压缩与容错）：
@@ -246,6 +259,29 @@ npm run self-test
 ```
 
 预期输出：连接成功 → 测试会话创建 → prompt 被接受 → 打印 agent 回复。
+
+## 省 token 的两个后台件（图片记忆 + 热榜简报）
+
+这两个能力是从外部插件移植进桥接的，**默认开启、都可以关**，开关都在 `config.json`：
+
+- **图片记忆（`sticker-memory`）**：私聊/群里同一张图、同一个表情反复出现时，每出现一次都会以图片
+  形式进模型、每张都是一笔视觉 token。现在第一次送图时文字标签会带 `id=<内容哈希>`，模型可以用
+  `qq_sticker_remember` 记一句「这张图是什么」；下次同一张图只注入一行
+  `[表情1 id=… （已记忆：…）]`，不再把图发给模型。库在 `state/sticker-memory.json`（只存哈希和
+  一句话，不存图片字节），模型写入走 `POST /api/socialV2/sticker-remember`。
+  - `socialV2.sticker.memory.enabled`（默认 `true`）：总开关；关掉后不再标 `id=`、不再查库。
+  - `socialV2.sticker.memory.applyToImages`（默认 `true`）：普通图片也参与；设 `false` 只记表情。
+  - `socialV2.sticker.memory.maxEntries`（默认 800）/ `maxNoteChars`（默认 160）。
+  - `socialV2.tools.stickerRemember`（默认 `true`）：是否给模型注册 `qq_sticker_remember`。
+- **热榜简报（`hot-trends`）**：后台定时抓「贴吧热议 + B站热门」（默认每 6 小时），缓存到
+  `state/hot-trends.json`；唤醒提示里只注入一行 `【热榜】贴吧热议：…；B站热门：…`（≤480 字）。
+  抓取全在后台、不进入对话也不花 token；缓存过期（默认 24 小时）或抓取失败就少这一行，不会报错打扰。
+  - `socialV2.hotTrends.enabled`（默认 `true`）、`intervalMs`（默认 6 小时，最小 10 分钟）、
+    `perSourceLimit`（默认 20）、`injectMaxChars`（默认 480）、`injectMaxAgeMs`（默认 24 小时）、
+    `briefTopPerSource`（默认 3）。
+  - 想核对这两行实际长什么样：`GET /api/socialV2/prompt` 的 `injectLines` 字段（控制台令牌）。
+
+自测：`npm run test:memory-trends`（模块级 + 在 VM 里跑真 `src/bridge.js` 的集成断言，不联网、不连 QQ）。
 
 ## 目录结构
 
@@ -268,6 +304,8 @@ qq-bridge/
     bridge.js           # 主程序
     dsh-client.js       # Node 版 DSH API 客户端（WS 下行）
     md-to-plain.js      # Markdown → QQ 纯文本
+    sticker-memory.js   # 图片/表情按内容哈希记忆（命中时只注入文字，不再送图）
+    hot-trends.js       # 贴吧热议 + B站热门抓取（唤醒提示里注入一行简报）
     self-test.js        # DSH 侧自测
   scripts/              # 测试/运维脚本（含 postinstall 的 patch-snowluma-sdk.mjs）
     patch-snowluma-sdk.mjs  # 修补 SDK 的 ESM 打包 bug（postinstall 自动执行）
@@ -355,6 +393,24 @@ SnowLuma 同一个账号的 **HTTP token（默认 3000 端口）与 WebSocket to
 - **AI 发语音默认关闭**（`socialV2.voice.enabled` 与 `tools.sendVoice` 默认 `false`）：先把音频放进 `audio/`，再到控制台打开开关；你自己发语音不受这个开关影响
 - agent 的 Markdown 回复会转成纯文本（链接保留 `文字 (url)` 形式）
 - `@snowluma/sdk` 的 npm 发布版存在 ESM 扩展名 bug，本仓库通过 postinstall 补丁修复（见 `scripts/patch-snowluma-sdk.mjs`）
+
+## 隐私边界（跨会话记忆默认关闭）
+
+跨会话「人」维度记忆能把别的私聊里某个人的近况，摘要成一行注入当前私聊的唤醒提示。
+这块属于敏感边界，默认是关的：
+
+- `socialV2.crossMemory.enabled` 默认 `false`。不显式打开，唤醒提示里不会出现任何别的私聊内容。
+- 打开后还必须显式配置顶层 `allow.private`（好友 QQ 号列表）作为可引用来源；为空等于没人可引用。
+- 默认只注摘要/关系（`recordOnly`），**不搬别的会话原文**；`includeRecentMessages: true` 才注入最近两条原话。
+- `autoRegister` 默认 `false`：模型自己写的「对某人的印象」只留在本会话，不会自动变成别的私聊可引用的
+  来源；控制台手写的人维度记忆（`POST /api/socialV2/cross-memory`）不受影响。
+- owner 的私聊永远不作为来源（除非显式 `includeOwnerSource: true`）；群聊既不注入也不作为来源。
+
+仓库本身不含真实 QQ 号/群号/本机路径。提交前跑 `npm run privacy-scan`（默认扫 tracked 文件，检查
+QQ 号/群号、Windows 用户目录与非系统盘绝对路径、凭据赋值、高熵串；命中或扫描截断都会 exit 1）。
+规则在 `scripts/privacy-rules.json`；需要放行时在 `scripts/privacy-scan.mjs` 的 `allowScoped` 里按
+「文件 + 规则」显式写，**不要整文件放行**。个人角色卡（含现实称呼/群名）默认不入库：
+文件留在本机 `roles/`，逐张写进 `.gitignore`（当前 5 张已这样处理），仓库只留通用卡。
 
 ## 合规提醒
 

@@ -66,3 +66,17 @@ docs/guides/VOICE.md
 # 语音库（用户个人音频素材，config.json 的 socialV2.voice.dir 指向此处）
 audio/
 
+# 本仓库的 agent 备忘：写的是本机路径与上号流程，只在本机用，不随仓库发布
+/AGENTS.md
+
+# 手工联调用的临时夹具（整份拷了 config.json / state 片段，放进来只为本地跑）
+/.tmp-manual-fixture/
+
+# 个人角色卡：含真实 QQ 号、群名、相处细节，只留本机，不进公开仓库。
+# （文件还在磁盘上，桥接照常加载；只是 git 不再跟踪。）
+/roles/哈基蜗-达芙妮.md
+/roles/蓝色大肥鱼-akari.md
+/roles/蓝色大肥鱼-摘星.md
+/roles/蓝色大肥鱼-谓之声.md
+/roles/蓝色大肥鱼-钻头.md
+

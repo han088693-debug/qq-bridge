@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { safeFetchBuffer } from '../src/safe-fetch.js';
+import { safeFetchBuffer, isProxyFakeIp, isTrustedMediaHost } from '../src/safe-fetch.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -45,6 +45,20 @@ try {
   check('safe-fetch 拒绝本机地址', false, '未抛出异常');
 } catch (error) {
   check('safe-fetch 拒绝本机地址', /内网|本机|禁止/.test(String(error?.message ?? error)), error?.message);
+}
+// 代理 fake-IP：只对腾讯媒体 CDN 放行，其它域名仍按内网拒绝。
+check('fake-IP IPv4 198.18/15 被识别', isProxyFakeIp('198.18.0.101'));
+check('fake-IP IPv6 2001:2::/48 被识别', isProxyFakeIp('2001:2::5d'));
+check('198.20/15 不误判为 fake-IP', !isProxyFakeIp('198.20.0.1'));
+check('腾讯媒体 CDN 域名允许 fake-IP',
+  isTrustedMediaHost('multimedia.nt.qq.com.cn') && isTrustedMediaHost('gxh.vip.qq.com') && isTrustedMediaHost('p.qpic.cn'));
+check('非腾讯域名不允许 fake-IP',
+  !isTrustedMediaHost('evilqq.com') && !isTrustedMediaHost('example.com'));
+try {
+  await safeFetchBuffer('https://example.com/', 1024 * 1024);
+  check('非腾讯域名解析到 fake-IP 仍被拒绝', false, '未抛出异常');
+} catch (error) {
+  check('非腾讯域名解析到 fake-IP 仍被拒绝', /内网|本机/.test(String(error?.message ?? error)), error?.message);
 }
 
 // 3. 桥接端点（可选）

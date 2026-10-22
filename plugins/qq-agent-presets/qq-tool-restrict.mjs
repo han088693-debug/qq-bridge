@@ -171,6 +171,86 @@ const SAFE_PREFIXES = [
 const SAFE_EXACT = new Set([
   'ask_user_question',
   'todo_write',
+  // B站只读四件套（2026-10-19）：群里有人丢 BV 号/视频链接时，机器人得能自己看正文。
+  // 刻意只放**只读**这四只 —— 回复评论、私信、投稿、上传那几只不给，
+  // 而且 profile 里的 mcp-bili 用 BILI_MCP_TOOLS 让它们根本不在 MCP 那头注册（两道闸）。
+  'mcp__bili__bili_video_info',
+  'mcp__bili__bili_subtitle',
+  'mcp__bili__bili_comments',
+  'mcp__bili__bili_search',
+  // 手机（雷电模拟器）只放行「看 + 操作」这一层；
+  // phone_shell 等于任意 adb shell，phone_pair/connect/devices 会改全局设备状态，故意不给。
+  'mcp__phone__phone_status',
+  'mcp__phone__phone_screenshot',
+  'mcp__phone__phone_dump',
+  'mcp__phone__phone_tap',
+  'mcp__phone__phone_tap_text',
+  'mcp__phone__phone_text',
+  'mcp__phone__phone_swipe',
+  'mcp__phone__phone_key',
+  'mcp__phone__phone_open_app',
+  'mcp__phone__phone_macro',
+  'mcp__phone__phone_record_screen',
+  // iPhone（SideTap / WebDriverAgent）。只放行「看 + 操作」；
+  // 故意不放行：act（批量调用等于绕过白名单）、send_message/send_image（自带人工审批闸门）、
+  // read_messages/get_clipboard/set_clipboard/save_clipboard_image（隐私边界）、unlock（要明文锁屏密码）。
+  'mcp__iphone__screen_info',
+  'mcp__iphone__screenshot',
+  'mcp__iphone__screenshot_file',
+  'mcp__iphone__ocr',
+  'mcp__iphone__find_text',
+  'mcp__iphone__tap',
+  'mcp__iphone__tap_text',
+  'mcp__iphone__long_press',
+  'mcp__iphone__swipe',
+  'mcp__iphone__scroll',
+  'mcp__iphone__scroll_until_found',
+  'mcp__iphone__type_text',
+  'mcp__iphone__set_field_text',
+  'mcp__iphone__press_home',
+  'mcp__iphone__open_app',
+  'mcp__iphone__open_apps',
+  'mcp__iphone__close_app',
+  'mcp__iphone__current_app',
+  'mcp__iphone__wait_for_app',
+  'mcp__iphone__wait_stable',
+  'mcp__iphone__wait_for_text',
+  'mcp__iphone__current_page',
+  'mcp__iphone__goto_home_page',
+  'mcp__iphone__find_on_home_screen',
+  // QQ 空间（旧 phone-mcp 通道，2026-10-21 雷电模拟器卸载后已不再挂载 → 2026-10-22 删除死名单）。
+  // 发说说已由 mcp__qzone__qzone_post 接回（见下），这里不再保留 mcp__phone__qzone_*。
+  // QQ 空间巡逻（qzone-sweeper 移植版 MCP，2026-10-20）：只读扫描 + 带硬上限的点赞/评论。
+  // 配额在 MCP 内部扣（赞 8/天、评 3/天、每小时 6 动作、60 分钟冷却、01:00-08:00 免打扰）。
+  'mcp__qzone__qzone_scan',
+  'mcp__qzone__qzone_like',
+  'mcp__qzone__qzone_comment',
+  'mcp__qzone__qzone_status',
+  // 空间「自己这一侧」（2026-10-21 v1.1.0）：看自己的说说 → 看某条下面的评论 → 精准回复。
+  // 前两个只读；第三个发出去撤不回，所以配额更细（每条说说 ≤3、同一人 ≤1、每天 ≤10、
+  // 间隔 60 秒、正文 ≤40 字、夜里不发），全部在 MCP 内部落盘硬拦。
+  'mcp__qzone__qzone_self_posts',
+  'mcp__qzone__qzone_post_comments',
+  'mcp__qzone__qzone_reply_comment',
+  // 看指定人（含主人）的空间（2026-10-22 v1.1.1 从 phone-mcp 的 qzone_user_posts 迁回）：只读。
+  'mcp__qzone__qzone_user_posts',
+  // 发说说（2026-10-22 v1.1.1 从 phone-mcp 迁回）：正文 + 可选配图，配额在 MCP 内部
+  // 独立记账（3 条/分、20 条/天），不占点赞/评论额度。
+  'mcp__qzone__qzone_post',
+  // 小黑盒（2026-10-20 真机 UI 自动化；2026-10-22 起读接口 + 登录态发评论走 API，
+  // 手机只留给点赞/发帖/回复和没有登录态时的兜底）。
+  // 配额在 MCP 内部扣（评 6/天、赞 12/天、间隔 5 分钟、同一帖 1 次；发 2 篇/天、间隔 3 小时）。
+  // 评论/回复只在 18:30-21:00 开窗（settings.json 的 commentWindow）。
+  'mcp__heybox__heybox_status',
+  'mcp__heybox__heybox_feed',
+  'mcp__heybox__heybox_open',
+  'mcp__heybox__heybox_read',
+  'mcp__heybox__heybox_comment',
+  'mcp__heybox__heybox_like',
+  'mcp__heybox__heybox_post',
+  'mcp__heybox__heybox_reply',
+  'mcp__heybox__heybox_comments',
+  'mcp__heybox__heybox_my_posts',
 ])
 
 export function apply(ctx) {

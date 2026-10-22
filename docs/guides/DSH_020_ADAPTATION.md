@@ -365,6 +365,10 @@ HTTP transport 下起作用，而三个 MCP server 全是 stdio。清掉是为�
 7. 若 DSH 改了 preset / 插件装载机制：`node scripts/setup-dsh.mjs` 后重启 DSH，再看
    `npm run test:setup-idempotent`。
 8. `npm run privacy-scan` + `npm run diagnose:acl`（后者需在**无沙箱**终端跑）。
+9. 核对 preset 的提示词变量：DSH **0.2.1** 起 agent loop 只注册 `provider` / `model`，`{{cwd}}`
+   已移除；persona 的 `prefix` / `suffix` 里再出现 `{{cwd}}` 会让装配在模型请求前抛
+   `unknown prompt variable "{{cwd}}" in section "deployment:persona-suffix"`。
+   `npm run verify:persona` 会拦住未注册变量；改完记得重新生成 bundle patch 并重启 DSH。
 
 ---
 
@@ -490,9 +494,10 @@ SnowLuma 同一账号的 **HTTP token（3000）与 WS token（3001）不同**，
 | `v0.2.0` | r1 —— DSH 0.2.0-rc.2 适配 |
 | ~~`v0.2.1`~~ | r2 —— 采用本方案**之前**的一次性发布：标签与 Release **已撤回**（提交 `9bb7b98` 仍在历史里）。本节全部内容都包含在 r3 中，撤回无功能影响。撤回理由：它不符合「主版本与 DSH 同步」的方案，且发布仅约 26 分钟、无二进制资产、无下游依赖，改写代价为零；留着则每次看标签列表都要额外解释一次 |
 | `v0.2.0-r3` | r3 —— 上游健康 + 客户端库升级 + clone 可移植性 + 1.14.20 实测 |
-| `v0.2.0-r4` | r4 —— **本版**：表情包/动图链路、DSH 同源联网搜索、issue 修复、整体体检（见附录 J） |
+| `v0.2.0-r4` | r4 —— 表情包/动图链路、DSH 同源联网搜索、issue 修复、整体体检（见附录 J） |
+| `v0.2.0-r5` | r5 —— **本版**：社交 v2 主链路、表情/图片/记忆/学习、插件层、人味仪表盘、角色卡（见附录 K） |
 
-`package.json` 是 `"private": true`（不发布到 npm），所以 `0.2.0-r4` 这种 prerelease 写法
+`package.json` 是 `"private": true`（不发布到 npm），所以 `0.2.0-r5` 这种 prerelease 写法
 不产生 npm 语义影响；版本号与标签保持一致，便于 `verify:adaptation` 对账。
 
 ### I. r3 时**未**修、r4 已修的问题
@@ -578,3 +583,146 @@ Bing **RSS** 仅作兜底；5 分钟查询缓存；空结果显式 `note`。安�
 - `saveSocialV2State()` 写盘失败只记日志、接口仍回 `ok:true`（需写盘队列，改动面大）；
 - `auditAndSend` 的返回值不反映真实发送结果（主回复路径已由 `lastSendSucceeded()` 兜住）；
 - `toolCallNames` 在 `turn/end` 丢失时不回收（有 15 分钟租约兜底，增长极慢）。
+
+---
+
+## 附：v0.2.0-r5 主要改动
+
+> 完整版见 [Release v0.2.0-r5](https://github.com/Derpyu520/qq-bridge/releases/tag/v0.2.0-r5)。
+> 本版是 0.2.0 适配之后体量最大的一轮：94 个文件（+14519/−803），其中 57 个新增，`src/bridge.js`
+> 单文件 +3614/−497。下面只记「改了什么 / 为什么」，不逐行复述。
+
+### K.1 社交 v2 主链路（一次调用 = 一次回复）
+
+- 发送统一到 `qq_send_message`：`messages[]`（1~多段文字）、文字 + 表情同批、引用回复；整批只占
+  **一次**冷却，逐段返回部分成功（发了哪些、哪些没发及原因），不再「调用一次工具 = 发一条」。
+- 冷却按整次回复而不是按接口：`reserveReplyInterval` 在入口预占、`completeReplyInterval` 在最后
+  一段发完后落盘，`replySendTimes` 记 `attemptAt/completedAt`；传输失败保守保留本次预占。
+- 发送去重 `isDuplicateSendV2` / `noteSentV2`：同会话短窗口内同一句话只发一次（12 条环形）。
+- 按会话策略（`socialV2.sessionPolicies` → `src/core/session-policies.mjs`）：冷却、单条字数、
+  每分钟/每小时上限可按 `private:QQ号`、`group:群号` 覆盖，并在唤醒提示里显式写「本会话放宽了哪些」。
+- 出站过滤（`src/outgoing-filter.mjs`）：拦掉「我调用工具/API」「作为 AI」这类露出机器味的句子。
+
+### K.2 表情与图片
+
+- 外部图库 `src/sticker-catalog.js`（梗鲸 `gallery-index.json`，约 2264 张，默认仅私聊）；
+  `src/sticker-media.js` 校验字节/尺寸并落盘缓存；`src/sticker-taste.js` 记品味画像与收藏候选；
+  `src/sticker-usage.js` 记会话去重 + 每小时/每天额度（库里只存 sha256）。
+- 图片记忆 `src/sticker-memory.js`：按**内容哈希**记一张图，命中后只注入
+  `[表情N id=… （已记忆：…）]`，不再每轮把同一张图的描述送进上下文（省 token）。
+- 发图 `src/image-send-lib.js`：只允许 `socialV2.image.allowDirs` 白名单目录（realpath 校验 + 魔数
+  png/jpeg/gif/webp + 体积上限），模型侧 `qq_send_image` / `qq_list_images`。
+- 大图降采样：超过 `IMAGE_INLINE_MAX_BYTES` 先本地缩到 `IMAGE_TARGET_EDGE` 再送模型。
+
+### K.3 记忆、日记、知识库、学习
+
+- 跨会话「人」维度记忆 `src/cross-memory-lib.js`（`state/cross-memory.json` + `people.json`）：
+  每个会话里关于「这个人」的事实，换会话也看得到；默认 `recordOnly`，只在提示里出现、不主动提。
+- 按会话日记 `src/diary-lib.js`：`state/diary/sessions/<scope>/YYYY-MM-DD.md`，`qq_write_diary` /
+  `qq_read_diary`；唤醒提示里带最近摘要。
+- 长期知识库 `src/knowledge-lib.js`（`state/knowledge/knowledge.jsonl`）：加/搜/最近/删/清理/整理，
+  每天 ≤40 条、总量 ≤2000 条，`qq_knowledge_*`。
+- 自我学习 v1 `src/style-learner.js`：从群聊提炼说话风格（`styleNotes`）、避免句式（`styleAvoid`）、
+  群友好感；`/api/socialV2/learning` 可查看、手动触发或清空。
+- 记忆整理（consolidation）：把散落的记忆压成几条可复用事实，同样受条数上限约束。
+- 热榜简报 `src/hot-trends.js`：贴吧热议 + B 站热门后台抓取，缓存 `state/hot-trends.json`，唤醒时
+  注入一行 ≤480 字（默认 6 小时一轮，24 小时内有效；抓取失败保留旧条目）。
+
+### K.4 唤醒与人设（省 token）
+
+- 人设卡按需注入 `src/wake-role-card.mjs`：首次、角色/卡内容变化、上下文压缩后才整卡注入，其余
+  回合只给一行「已注入」，不再每轮重复整卡。
+- 唤醒 prompt 汇总：节假日（`src/holidays.js`，2026 年放假安排静态表）、日记、提醒、热榜、跨会话
+  记忆、最近问候，各自有长度上限。
+- `@` 回复概率（`wake.atReplyProbability` 0.93 / `repeatAtReplyProbability` 0.75，120 秒重复窗口）
+  与私聊「这轮可以不回」骰子（`src/wake-extras.mjs`，只管私聊，群聊行为不变）。
+- 到点提醒 `src/reminders.js`：`reminders.json` + 定时 tick，`qq_set_reminder` / `qq_list_reminders` /
+  `qq_cancel_reminder`。
+
+### K.5 新通道 / 新工具 / 插件层
+
+- 开发指令通道：owner 私聊里以 `!!` 开头（手机输入法的全角 `！` 也认）的消息不进聊天人格，直接投给
+  一个 `standard` preset、带完整本地工具（bash/文件）的 DSH 会话，`!! reset` 重置。配置在 `devAgent`；
+  非 owner / 群聊永远命中不到这条分支。
+- 听歌 `src/music-now.js`：Windows GSMTC 读本机 QQ 音乐（不走 CDP），`qq_music_now`。
+- 本地语音转写 `src/voice-asr.js` / `src/voice-transcribe.js`：SILK → wav → whisper.cpp → opencc，
+  路径可用 `FFMPEG_PATH` / `WHISPER_CLI` / `WHISPER_MODEL` 覆盖。
+- 插件层 `src/plugin-host/`（`CONTRACT.md` + `index.mjs`）：`reminders` / `slang` / `token-ledger` 三个
+  内置插件走同一套宿主 API；控制台新增 `/api/plugins`。
+- 控制台「人味仪表盘」（`src/persona-audit.mjs` + `GET /api/persona/audit`）：话轮结构、句长、工具
+  痕迹、延迟、内部独白、记忆健康度，纯本地统计，不调用模型。
+
+### K.6 预设与 DSH 0.2.1
+
+- `dsh/agent-presets/qq-chat-v2/agent.cordis.yml` 去掉 `suffix: Your working directory is {{cwd}}.`：
+  DSH 0.2.1 的 agent loop 不再注册这个提示词变量，保留会直接报
+  `unknown prompt variable "{{cwd}}" in section "deployment:persona-suffix"`；`verify:persona`
+  现在会拦住未注册的提示词变量。
+- 新增【本部署只跑私聊】【反 AI 味 2.0：句法硬约束】【日记】【提醒】【发图】【手机（iPhone）】
+  【知识库（越逛越聪明）】【QQ 空间】【听歌】各节；表情段改成「文字 + 表情同一次
+  `qq_send_message(stickerId)`」；分条段默认 1~3 条、整批一个冷却。
+- `qq-tool-restrict.mjs` 白名单新增 B 站只读四件套、雷电手机、iPhone、QQ 空间、小黑盒工具；
+  `privateOnly: true` 时 `qq_send_group_message` 等群工具在注册期直接不注册。
+
+### K.7 角色卡
+
+新增 12 张（哈基蜗-达芙妮、嘴臭鲸鱼、小鲸鱼-通用系列 3 张、蓝色大肥鱼系列 6 张等），
+删除「傀儡助手」，`roles/小鲸鱼.md` 重写（+216/−173）；注入走 K.4 的按需机制。
+其中 5 张个人卡（哈基蜗-达芙妮、蓝色大肥鱼-akari/-摘星/-谓之声/-钻头）含真实 QQ 号、群名与相处细节，
+已 `git rm --cached` 并写进 `.gitignore`：文件留在本机照常加载，公开仓库只保留通用卡。
+
+### K.8 验证
+
+离线回归（2026-10-23 全量跑过）：`npm run test:audit` **52/52 脚本通过**（P0 整改前是 38/38，
+本轮把 12 个社交 v2 新测试（`test-music-now` 因依赖本机媒体会话归入显式豁免）、
+`test-cross-memory`、`test-privacy-scan` 并入，并加了「脚本必须登记」元测试）；
+`test-audit-regressions` 20/20（R17 权限、R18 路由鉴权登记、R19 会话隔离、R20 会话绑定静态校验）、
+`test-issue-regressions` 全过、`test-stickers` 41/41、`test-voice-system` 45/45（含本机无设备时的
+显式跳过）、`test-qq-model-view` 8/8、`test-reply-interval-local` 18/18、`test-sticker-memory-trends`
+17/17、`test-preset-prompt` 12/12、`test-role-card` 8/8、`test-qq-preset-contract` 7/7、
+`test-plugin-host` 4/4、`test-diary` 6/6、`test-image-send` 5/5、`test-private-improvements` 5/5、
+`test-wake-extras` 5/5、`test-wake-role-inject` 2/2、`test-at-reply-probability` 1/1、
+`test-persona-audit` 6/6、`test-slang-learn` 5/5、`test-media-search` 全过。
+`test-vision-media` 9/11：两项读**本机实时环境**（`config.dsh.reasoningEffort` 当前 `high` 而用例要求
+`max`；`example.com` 当时解析到真实 IP，没走 fake-IP 拒绝分支），不是代码失败。
+
+### K.9 仍已知未修
+
+- `test-vision-media` 的两项仍依赖实时配置/实时 DNS，换机器结果会变，还没改成 fixture；
+- 图片记忆只有条数上限（`maxEntries: 800`），没有按时间衰减；
+- 热榜抓取失败保留旧条目，但没有「连续失败 N 次告警」。
+
+### K.10 P0 安全加固（2026-10-23，独立复核后）
+
+- **权限**：`/api/socialV2/policy` 加入 `adminOnlyV2Paths`（仅控制台令牌），agent token 的 GET/POST
+  均 403；`test-audit-regressions` 新增 R17（403 且 `config.json` 字节不变）与 R18 路由鉴权登记
+  （从 `src/bridge.js` 提取全部 `/api/socialV2/` 路由，未分类即失败）。原因是旧版把改模型/effort
+  的能力放在不在 agent 白名单里的 `/api/dsh/effort`，新版 policy 端点落进了 `/api/socialV2/` 前缀，
+  等于给智能体开了一条后门。
+- **复核修复**：`learning` / `tool-log/clear` / `feedback-clear` / `record-sent` 同样收进
+  `adminOnlyV2Paths` —— 这些路由没有 token↔key 绑定，A 会话的合法令牌能读/改/清空 B 的学习结果。
+  新增 R19（A 的真实会话令牌 + `x-agent-call` 打 B 的 learning GET/POST → 403 且 B 状态不变），
+  R17 改用真实会话令牌覆盖 MCP 实走路径。
+- **隐私扫描器**：修了三个真实缺陷 —— 数字规则被 `isNoise` 判成噪音（QQ/群号规则永远报 0）、
+  每文件 5000 次/3 秒截断只打警告就放过、`git ls-files` 把中文文件名转义导致角色卡从未被扫。
+  现在数字规则跳过噪音过滤、截断即 `exit 1`、`core.quotepath=false` + `-z` 读文件名；
+  放行改为 `allowScoped` 按「文件 + 规则」。新增 `test-privacy-scan` 自测（现 18 项）。
+- **复审建议加固（第二批）**：
+  - R18 的路由枚举改成单/双/反引号都认，并新增 R20：按 `if (req.method` 切出分发块，每个
+    `AGENT_VISIBLE_ROUTES` 必须命中含 `agentTokenOk(` / `keyForAgentToken(` 的块，防止手工清单
+    把「靠前缀放行、路由内不绑定 key」的端点误标成 visible。
+  - `allowScoped` 无通配符时改为**精确路径**匹配（不再前缀放行整目录）；`denyFiles` 修掉
+    `(?:^|/)^…$` 锚点拼接产生的死规则，目录规则先去掉尾斜杠再拼 `(?:/|$)`（否则只匹配
+    `state/` 本身、漏掉 tracked 的 `state/secret.json`），`state/`、`audio/` 现在按目录前缀生效，
+    嵌套 `*.log` 也能命中，扫描到被拒目录会留下 finding 而不是静默跳过。
+  - R19 补 B 的 `fewshots` 与「控制台 clear 仍可用」断言；VM 返回的数组是另一 realm 的
+    `Array`，断言改用长度/展开对象，避免 `deepEqual` 原型不一致的假失败。
+- **真实数据**：真实 QQ 号/群号、工具安装目录的本机绝对路径全部换占位符
+  （`private:10001` / `group:100001` / `state/voice-paths.json`）；5 张含个人背景的角色卡
+  `git rm --cached` 并入 `.gitignore`。复扫 tracked 199 文件 0 命中。
+- **跨会话记忆**：`enabled` 默认 `false`；必须显式 `allow.private` 才引用来源；默认只注摘要/关系，
+  `includeRecentMessages` 才注入原话；`autoRegister` 默认 `false`，AI 写的印象不再自动变成来源。
+  新增 `test-cross-memory` 8 项（默认不泄漏 / 显式授权才生效 / owner 永不作为来源）。
+- **测试入口**：新增元测试，`scripts/test-*.mjs` 必须出现在主审计清单或显式豁免清单里；
+  套件从 38 个脚本扩到 52 个（`Audit suite: 52/52`）。
+

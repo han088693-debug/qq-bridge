@@ -96,7 +96,7 @@ test('特殊内容可安全往返（空行、缩进、Markdown、模板变量、
     'const a = 1; // { 括号 } 也不能破坏 YAML',
     '```',
     '',
-    '【中文段落】含全角标点：，。！？——以及 {{model}} / {{cwd}} 变量',
+    '【中文段落】含全角标点：，。！？——以及 {{model}} / {{provider}} 变量',
     '结尾不留多余空行',
   ].join('\n');
   // 必须在保留安全不变量的前提下追加特殊内容，否则会被阻断校验拦下
@@ -152,13 +152,15 @@ test('写回沿用文件主导行尾，且不吞掉块尾空行', () => {
 
 test('只含空格/Tab 的行也能安全往返（不会被当成空行读丢）', () => {
   const spaced = [
-    ...originalPrefix.split('\n').slice(0, 3),
+    ...originalPrefix.split('\n').slice(0, 4),
     '   ',
     '\t',
     ' 带前后空格的正文 ',
     '正常一行',
   ].join('\n');
-  // 前 3 行来自原文，因此安全不变量仍然齐全
+  // 前 4 行来自原文，因此安全不变量仍然齐全
+  // （折叠标量把「安全规则」和「工具协议」两段各折成一行；只取 3 行时，
+  //   一旦预设里多插一个空行分段，「不会自动发送到 QQ」就会被挤出样本。）
   const next = renderPresetPromptYaml(source, spaced);
   assert.equal(extractPresetPrefix(next), spaced, '空白行必须原样保留');
 });

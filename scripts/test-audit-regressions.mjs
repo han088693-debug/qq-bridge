@@ -151,7 +151,9 @@ await test('R4 timeout/replyCheck 类暂存唤醒按定时器语义补发', asyn
     st.wakeConfig.sleepUntil = new Date(Date.now() - 1000).toISOString();
 
     const result = h.replayPendingWakeReasonsV2('group:456');
-    assert.equal(result?.action, 'timer', 'timeout 必须走定时器补偿，而不是按未读判断');
+    // 返回值只给测试/日志看，调用方不消费。队列里同时有可补的消息唤醒时优先返回 'replayed'，
+    // 但定时器那条仍必须被补偿 —— 真正的契约由下面「到期的 timeout 唤醒确实补发」断言。
+    assert.ok(['timer', 'replayed'].includes(result?.action), 'timeout 必须走定时器补偿，而不是按未读判断');
     // 到期定时器被补偿后应立即补一次 timeout 唤醒
     for (let i = 0; i < 40 && !h.calls.prompts.length; i += 1) await sleep(25);
     assert.equal(h.calls.prompts.length, 1, '到期的有限潜水必须补发一次 timeout 唤醒');
@@ -433,6 +435,171 @@ await test('R16 appendSocialV2Message 保留 kind/emojiId/summary/subType', asyn
     // 兜底地址仍然能从落库后的字段推出来（这是 fetchOneBotImage 的实际输入）。
     assert.match(String(h.emojiCdnCandidates(stored.media[0].emojiId)[0] ?? ''), /gxh\.vip\.qq\.com/, '落库字段应足以推出 CDN 兜底地址');
   } finally { await h.close(); }
+});
+
+// ── R17. 会话策略接口必须仅控制台可用 ───────────────────────────────────────
+// 旧行为：/api/socialV2/policy 被 /api/socialV2/ 前缀放行，MCP 进程同时持有
+// console/agent 两个令牌，于是会话主体能读写任意会话的 model/effort 并落盘 config.json。
+// 这等于把「谁可以改这个会话用哪个模型」从控制台交给了 AI 自己。
+await test('R17 /api/socialV2/policy 仅控制台可用（agent token 403 且不写盘）', async () => {
+  const h = await bridgeHarness();
+  try {
+    h.setMode('reserved2');
+    // 用真实会话令牌（而不是随便编一个）：覆盖 isLiveAgentToken + x-agent-call 这条 MCP 实际路径。
+    const liveToken = h.getSocialV2State('private:123').agentToken;
+    await withServer(h, async (port) => {
+      const configFile = path.join(h.temp, 'config.json');
+      const before = fs.readFileSync(configFile);
+      const key = encodeURIComponent('private:123');
+      const agentGet = await call(port, `/api/socialV2/policy?key=${key}`, {
+        token: liveToken, headers: { 'x-agent-call': '1' },
+      });
+      assert.equal(agentGet.status, 403, `agent token 读策略必须 403（实得 ${agentGet.status}）`);
+      const agentPost = await call(port, '/api/socialV2/policy', {
+        method: 'POST', token: liveToken, headers: { 'x-agent-call': '1' },
+        body: { key: 'private:123', clear: true },
+      });
+      assert.equal(agentPost.status, 403, `agent token 改策略必须 403（实得 ${agentPost.status}）`);
+      assert.deepEqual(fs.readFileSync(configFile), before, '403 不得写 config.json');
+      // 控制台（只带 console token）仍然可用。
+      const consoleGet = await call(port, `/api/socialV2/policy?key=${key}`);
+      assert.equal(consoleGet.status, 200, '控制台读策略必须放行');
+      assert.equal(consoleGet.json?.ok, true);
+      const consolePost = await call(port, '/api/socialV2/policy', {
+        method: 'POST', body: { key: 'private:123', clear: true },
+      });
+      assert.equal(consolePost.status, 200, '控制台写策略必须放行');
+    });
+  } finally { await h.close(); }
+});
+
+// ── R19. 学习接口必须绑定会话：A 的令牌不能读写 B 的学习结果 ───────────────
+// 旧行为：/api/socialV2/learning 在前缀白名单内，但路由只校验 body.key 格式，
+// 不校验令牌归属，于是 A 私聊的合法 agentToken 能改/清空 B 私聊的风格、例句、好感。
+await test('R19 /api/socialV2/learning 会话间隔离（A 令牌不能读/改 B）', async () => {
+  const h = await bridgeHarness();
+  try {
+    h.setMode('reserved2');
+    const A = 'private:20001';
+    const B = 'private:20002';
+    const tokenA = h.getSocialV2State(A).agentToken;
+    const stB = h.getSocialV2State(B);
+    stB.styleNotes = ['B 的原有风格'];
+    stB.fewshots = [{ user: 'B 问', bot: 'B 答' }];
+    stB.affection = { score: 1 };
+    const headers = { 'x-agent-call': '1' };
+    await withServer(h, async (port) => {
+      const keyB = encodeURIComponent(B);
+      const agentGet = await call(port, `/api/socialV2/learning?key=${keyB}`, { token: tokenA, headers });
+      assert.equal(agentGet.status, 403, `A 令牌读 B 的学习结果必须 403（实得 ${agentGet.status}）`);
+      const agentSet = await call(port, '/api/socialV2/learning', {
+        method: 'POST', token: tokenA, headers,
+        body: { key: B, action: 'set', styleNotes: ['被 A 改写'] },
+      });
+      assert.equal(agentSet.status, 403, `A 令牌改 B 的学习结果必须 403（实得 ${agentSet.status}）`);
+      const agentClear = await call(port, '/api/socialV2/learning', {
+        method: 'POST', token: tokenA, headers,
+        body: { key: B, action: 'clear' },
+      });
+      assert.equal(agentClear.status, 403, `A 令牌清空 B 的学习结果必须 403（实得 ${agentClear.status}）`);
+      assert.deepEqual(stB.styleNotes, ['B 的原有风格'], 'B 的风格不得被 A 改写');
+      assert.deepEqual(stB.fewshots, [{ user: 'B 问', bot: 'B 答' }], 'B 的例句不得被 A 改写');
+      assert.deepEqual(stB.affection, { score: 1 }, 'B 的好感度不得被 A 清空');
+      const consoleGet = await call(port, `/api/socialV2/learning?key=${keyB}`);
+      assert.equal(consoleGet.status, 200, '控制台读学习结果必须放行');
+      assert.deepEqual(consoleGet.json?.styleNotes, ['B 的原有风格']);
+      // 控制台仍应保留清空能力（admin-only 不等于废掉管理接口）。
+      const consoleClear = await call(port, '/api/socialV2/learning', {
+        method: 'POST', body: { key: B, action: 'clear' },
+      });
+      assert.equal(consoleClear.status, 200, '控制台清空学习结果必须放行');
+      // VM 里赋的 [] 是另一 realm 的 Array，deepEqual 会因原型不同误报，按内容断言。
+      assert.equal(stB.styleNotes.length, 0, '控制台 clear 应清空风格');
+      assert.equal(stB.fewshots.length, 0, '控制台 clear 应清空例句');
+      assert.deepEqual({ ...stB.affection }, {}, '控制台 clear 应清空好感度');
+    });
+  } finally { await h.close(); }
+});
+
+// ── R18. 路由鉴权登记表 ─────────────────────────────────────────────────────
+// 权限回归的根因不是改坏了某一行，而是「新增了一个 /api/socialV2/ 端点，但它既没被
+// 拉进 adminOnlyV2Paths，又因为前缀白名单自动对 agent 放行」。靠人记不住，所以这里
+// 把当前每个 v2 路由的暴露面钉成清单：新增/删除路由都必须在本测试里显式登记。
+//
+// 分类口径（改代码时同步改这里）：
+//   adminOnlyV2Paths          → 网关层对 x-agent-token 直接 403（控制台专用）
+//   ADMIN_GET_ONLY_ROUTES     → 仅 GET 对 agent 拒绝（写操作仍由各自路由校验）
+//   AGENT_VISIBLE_ROUTES      → 会话主体可用（MCP 工具面）
+const ADMIN_GET_ONLY_ROUTES = ['/api/socialV2/feedback', '/api/socialV2/tool-log'];
+const AGENT_VISIBLE_ROUTES = [
+  '/api/socialV2/slang/submit', '/api/socialV2/sticker-note', '/api/socialV2/sticker-remark',
+  '/api/socialV2/collect-sticker', '/api/socialV2/state',
+  '/api/socialV2/diary/write', '/api/socialV2/diary/read', '/api/socialV2/prompt',
+  '/api/socialV2/unread', '/api/socialV2/recent', '/api/socialV2/mark-read',
+  '/api/socialV2/wake-config', '/api/socialV2/send-burst', '/api/socialV2/send-message',
+  '/api/socialV2/send-poke', '/api/socialV2/sticker-image', '/api/socialV2/self-image',
+  '/api/socialV2/sticker-remember', '/api/socialV2/send-voice', '/api/socialV2/send-sticker',
+  '/api/socialV2/list-images', '/api/socialV2/send-image', '/api/socialV2/voices',
+  '/api/socialV2/sticker-list', '/api/socialV2/sticker-taste', '/api/socialV2/wait',
+  '/api/socialV2/check-send',
+  '/api/socialV2/my-recent', '/api/socialV2/message-detail',
+  '/api/socialV2/forward-message', '/api/socialV2/forward-media', '/api/socialV2/active-members',
+  '/api/socialV2/memory-append', '/api/socialV2/memory-update', '/api/socialV2/memory',
+  '/api/socialV2/memory-remove', '/api/socialV2/memory-clear', '/api/socialV2/reminder-add',
+  '/api/socialV2/reminder-list', '/api/socialV2/reminder-cancel', '/api/socialV2/slang/query',
+];
+
+await test('R18 每个 /api/socialV2/ 路由都必须登记暴露面（新增路由不得静默放行）', async () => {
+  const source = fs.readFileSync(new URL('../src/bridge.js', import.meta.url), 'utf8');
+  const routes = [...new Set([...source.matchAll(/(['"`])(\/api\/socialV2\/[A-Za-z0-9_./:-]+)\1/g)]
+    .map((match) => match[2]))].filter((route) => route !== '/api/socialV2/');
+  const adminBlock = source.match(/const adminOnlyV2Paths = \[([^\]]+)\]/);
+  assert.ok(adminBlock, '找不到 adminOnlyV2Paths：鉴权登记测试已失效，请更新本测试');
+  const admin = [...adminBlock[1].matchAll(/(['"])(\/api\/socialV2\/[^'"]+)\1/g)].map((match) => match[2]);
+  assert.ok(routes.length >= 50, `路由清单解析异常（只找到 ${routes.length} 条）`);
+  for (const route of routes) {
+    const known = admin.includes(route)
+      || ADMIN_GET_ONLY_ROUTES.includes(route)
+      || AGENT_VISIBLE_ROUTES.includes(route);
+    assert.ok(known, `新增 v2 路由未登记暴露面：${route} —— 是控制台专用就加进 adminOnlyV2Paths，`
+      + '是会话工具就加进 AGENT_VISIBLE_ROUTES，并想清楚它能不能改配置/碰别人的会话');
+  }
+  const present = new Set(routes);
+  for (const stale of [...admin, ...ADMIN_GET_ONLY_ROUTES, ...AGENT_VISIBLE_ROUTES]) {
+    assert.ok(present.has(stale), `登记表里的路由在源码中不存在（已删除？）：${stale}`);
+  }
+  const overlap = admin.filter((route) => AGENT_VISIBLE_ROUTES.includes(route));
+  assert.deepEqual(overlap, [], `同一路由不能既 admin-only 又对 agent 放行：${overlap.join(', ')}`);
+  assert.ok(admin.includes('/api/socialV2/policy'), 'policy 必须在 adminOnlyV2Paths 里');
+  // 这些路由没有 token↔key 绑定，只能控制台用（historical bug：learning 曾在 visible 清单里）。
+  for (const route of ['/api/socialV2/learning', '/api/socialV2/tool-log/clear', '/api/socialV2/feedback-clear']) {
+    assert.ok(admin.includes(route), `${route} 必须 adminOnlyV2Paths（无 key 绑定，不能交给会话主体）`);
+  }
+  assert.ok(admin.includes('/api/socialV2/record-sent'), 'record-sent 必须 adminOnlyV2Paths（内部接口不接受外部调用）');
+});
+
+// ── R20. 会话绑定的静态体检：visible 清单不能凭手写就把未绑定路由放进来 ──────
+// R18 只要求「路由被分类」，分类错了仍会绿（learning 就曾这样混过去）。这里进一步要求
+// 每个 AGENT_VISIBLE_ROUTES 对应的分发块里真的出现 agentTokenOk / keyForAgentToken。
+await test('R20 agent 可见路由必须做会话绑定（防止 R18 手工清单误分类）', async () => {
+  const source = fs.readFileSync(new URL('../src/bridge.js', import.meta.url), 'utf8');
+  const blocks = [];
+  let at = source.indexOf('\n        if (req.method');
+  while (at >= 0) {
+    const next = source.indexOf('\n        if (req.method', at + 1);
+    blocks.push(source.slice(at, next === -1 ? source.length : next));
+    at = next;
+  }
+  assert.ok(blocks.length >= 100, `分发块解析异常（只找到 ${blocks.length} 个）`);
+  const unbound = [];
+  for (const route of AGENT_VISIBLE_ROUTES) {
+    const hits = blocks.filter((block) => block.includes(`'${route}'`) || block.includes(`"${route}"`));
+    if (!hits.length) { unbound.push(`${route}（找不到分发块）`); continue; }
+    if (!hits.some((block) => /agentTokenOk\(|keyForAgentToken\(/.test(block))) {
+      unbound.push(`${route}（块内没有 agentTokenOk/keyForAgentToken）`);
+    }
+  }
+  assert.deepEqual(unbound, [], `agent 可见路由必须校验令牌归属：\n${unbound.join('\n')}`);
 });
 
 if (failures) {

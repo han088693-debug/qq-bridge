@@ -15,11 +15,23 @@ import * as safeFetch from '../src/safe-fetch.js';
 import * as forward from '../src/forward.js';
 import * as slang from '../src/slang-learner.js';
 import * as sticker from '../src/sticker-lib.js';
+import * as stickerMemory from '../src/sticker-memory.js';
+import * as hotTrends from '../src/hot-trends.js';
 import * as modelPrices from '../src/model-prices.js';
 import * as tokenLedger from '../src/token-ledger.js';
 import * as voiceLib from '../src/send-voice-lib.js';
 import * as presetPrompt from '../src/preset-prompt.js';
+import * as roleCard from '../src/role-card.js';
+import * as wakeRoleCard from '../src/wake-role-card.mjs';
+import * as wakeExtras from '../src/wake-extras.mjs';
+import * as outgoingFilter from '../src/outgoing-filter.mjs';
+import * as sessionPolicies from '../src/core/session-policies.mjs';
 import * as stateAcl from '../src/state-acl.mjs';
+import * as reminders from '../src/reminders.js';
+import * as diaryLib from '../src/diary-lib.js';
+import * as holidays from '../src/holidays.js';
+import * as crossMemory from '../src/cross-memory-lib.js';
+import * as styleLearner from '../src/style-learner.js';
 import { unwrap, createTurnCollector } from '../src/dsh-client.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -120,7 +132,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     ensureSession, ensureSlangLearnerSession, resolvePresetName, deliverPrompt, drainPromptQueue,
     sendToQQ, sendStickerV2, handleIncoming, startConsoleServer, cfg, state, api, promptQueues,
     getSocialV2State, appendSocialV2Message, recordSentMessagesV2,
-    buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, socialV2,
+    buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, evaluateWakeTriggerV2, socialV2,
+    formatCrossMemoryV2, crossMemoryConfig, crossMemorySources,
     refreshMode, modeAllowed, trackTurnEvent, replayPendingWakeReasonsV2,
     collectors, setupSleepTimerV2,
     getInitialPrompt, setInitialPrompt, loadInitialPrompts, formatInitialPromptV2,
@@ -130,6 +143,10 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     isConversationBusyV2, v2TurnStartAt, turnLeaseNoted, TURN_BUSY_LEASE_MS,
     settingFromDshNamespace, selfIdentityTextV2, buildWakeReminderPromptV2,
     getMode() { return currentMode; },
+    // 私聊改进落地后的可测单元：提醒库、图片预处理、发送去重、记忆整理。
+    reminderStore, prepareImageForModel, IMAGE_INLINE_MAX_BYTES, IMAGE_TARGET_EDGE,
+    memoryConsolidationConfig, buildMemoryConsolidationPrompt, parseMemoryConsolidationJson,
+    isDuplicateSendV2, noteSentV2,
     setSelfIdentity(display, id) {
       selfDisplayName = String(display ?? '');
       selfUserId = String(id ?? '');
@@ -160,7 +177,18 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     SnowLumaWebSocketClient: FakeBot, text: (s) => s,
     discoverDshLaunchToken: () => '', unwrap, createTurnCollector,
     ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
-    ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt,
+    ...stickerMemory, ...hotTrends,
+    ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt, ...roleCard,
+    ...wakeRoleCard, ...wakeExtras, ...outgoingFilter, ...sessionPolicies,
+    ...reminders, ...diaryLib, ...holidays, ...styleLearner, ...crossMemory,
+    // bridge.js 用 `displayName as crossDisplayName` 别名导入，展开模块拿不到别名。
+    crossDisplayName: crossMemory.displayName,
+    // bridge.js 顶层有 `const execFileAsync = promisify(execFile)`（图片降采样用），
+    // 测试里不该真的 spawn ffmpeg：桩成"什么都不产出"，prepareImageForModel 会走失败回退分支。
+    execFile: () => {},
+    promisify: () => async () => ({ stdout: '', stderr: '' }),
+    // 语音转写同理：不起 whisper、不碰网关，直接回空串（调用方本来就有 catch 回退）。
+    createRecordAsr: () => ({ transcribeRecordSegment: async () => '', cacheSize: () => 0 }),
     // ACL 收紧会 spawn icacls 去改**真实**文件系统；测试不该做这件事（同理见下面的
     // cleanupTemp / processAudioVolume 桩）。桩成成功，让 hardenStateDirAcl 走正常分支。
     hardenDir: () => ({ ok: true, detail: 'stub' }),
