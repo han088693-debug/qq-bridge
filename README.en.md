@@ -153,3 +153,7 @@ npm run test-stickers
 ## Compliance
 
 SnowLuma is an independent third-party project and is not affiliated with Tencent/QQ. This project is for learning and technical research only; please follow the relevant terms and the QQ User Agreement.
+
+## Licensing in this fork
+
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE-MITNC) applies only to original contributions owned by han088693-debug in this fork. The code from [upstream revision `a49877f4`](https://github.com/Derpyu520/qq-bridge/tree/a49877f4e58d04e47532d44b803360d0f001160d) retains its [MIT license](LICENSE). Third-party components retain their own terms.

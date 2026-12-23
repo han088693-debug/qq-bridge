@@ -366,3 +366,7 @@ SnowLuma 同一个账号的 **HTTP token（默认 3000 端口）与 WebSocket to
 ## 合规提醒
 
 SnowLuma 是独立第三方项目，与腾讯/QQ 无隶属关系，仅供学习与技术研究；使用前请阅读其 EULA 与《QQ 用户协议》。
+
+## 许可范围
+
+han088693-debug 在此派生仓库中新增并拥有版权的原创内容采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE-MITNC)。[上游版本 `a49877f4`](https://github.com/Derpyu520/qq-bridge/tree/a49877f4e58d04e47532d44b803360d0f001160d) 的代码保留[原有 MIT 许可](LICENSE)。第三方组件沿用各自条款。
